@@ -16,6 +16,7 @@ from app.integrations.google_gmail import GmailApiClient, GmailApiError
 
 from app.integrations.google_protocol import (
     GOOGLE_GMAIL_READ_SCOPE,
+    GOOGLE_GMAIL_SEND_SCOPE,
     GOOGLE_TOKEN_ENDPOINT,
     read_google_json_response,
 )
@@ -31,17 +32,25 @@ class GoogleOAuthError(RuntimeError):
 
 def build_google_authorization_url(
     *, client_id: str, redirect_uri: str, state: str, code_challenge: str,
+    include_send: bool = False,
 ) -> str:
     if not all(isinstance(v, str) and v.strip() for v in (
         client_id, redirect_uri, state, code_challenge,
     )):
         raise ValueError("Google OAuth configuration is incomplete.")
 
+    if not isinstance(include_send, bool):
+        raise ValueError("include_send must be a boolean.")
+    scopes = (*GOOGLE_OIDC_SCOPES, GOOGLE_GMAIL_READ_SCOPE)
+    if include_send:
+        from app.integrations.google_protocol import GOOGLE_GMAIL_SEND_SCOPE
+        scopes = (*scopes, GOOGLE_GMAIL_SEND_SCOPE)
+
     params = {
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": " ".join((*GOOGLE_OIDC_SCOPES, GOOGLE_GMAIL_READ_SCOPE)),
+        "scope": " ".join(scopes),
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
@@ -55,6 +64,7 @@ def build_google_authorization_url(
 def exchange_google_code(
     *, code: str, verifier: str, client_id: str,
     client_secret: str, redirect_uri: str,
+    require_refresh_token: bool = True,
 ) -> dict:
     if not all(isinstance(v, str) and v for v in (
         code, verifier, client_id, client_secret, redirect_uri,
@@ -90,7 +100,12 @@ def exchange_google_code(
 
     if (
         not isinstance(access_token, str) or not access_token
-        or not isinstance(refresh_token, str) or not refresh_token
+        or (require_refresh_token and (
+            not isinstance(refresh_token, str) or not refresh_token
+        ))
+        or (refresh_token is not None and (
+            not isinstance(refresh_token, str) or not refresh_token
+        ))
         or not isinstance(token_type, str) or token_type.lower() != "bearer"
         or not isinstance(scope, str)
         or GOOGLE_GMAIL_READ_SCOPE not in scope.split()
@@ -180,6 +195,9 @@ def create_google_oauth_blueprint(
         data = request.get_json(silent=True)
         if not isinstance(data, dict) or data.get("consent_confirmed") is not True:
             return jsonify({"error": "Explicit consent is required."}), 400
+        request_send_access = data.get("request_send_access", False)
+        if not isinstance(request_send_access, bool):
+            return jsonify({"error": "Send access choice must be a boolean."}), 400
 
         try:
             attempt = integration_service.create_oauth_attempt(
@@ -189,12 +207,14 @@ def create_google_oauth_blueprint(
                 redirect_uri=redirect_uri,
                 consent_confirmed=True,
                 ttl_seconds=600,
+                request_send_access=request_send_access,
             )
             authorization_url = build_google_authorization_url(
                 client_id=client_id,
                 redirect_uri=redirect_uri,
                 state=attempt["state"],
                 code_challenge=attempt["code_challenge"],
+                include_send=request_send_access,
             )
         except (ValueError, PermissionError, RuntimeError):
             return jsonify({"error": "Could not start Google authorisation."}), 400
@@ -203,7 +223,10 @@ def create_google_oauth_blueprint(
             "authorization_url": authorization_url,
             "expires_at": attempt["expires_at"],
             "provider": "gmail",
-            "requested_access": ["email.read"],
+            "requested_access": (
+                ["email.read", "email.send"]
+                if request_send_access else ["email.read"]
+            ),
         }), 200
 
     @blueprint.get("/api/integrations/google/gmail/callback")
@@ -245,44 +268,109 @@ def create_google_oauth_blueprint(
                 client_id=client_id,
                 client_secret=client_secret,
                 redirect_uri=redirect_uri,
+                require_refresh_token=False,
             )
             identity = fetch_google_userinfo(tokens["access_token"])
+            granted_scopes = tokens.get("scope")
+            if (
+                not isinstance(granted_scopes, str)
+                or GOOGLE_GMAIL_READ_SCOPE not in granted_scopes.split()
+            ):
+                raise GoogleOAuthError("Google Gmail read consent is missing.")
+
+            request_send_access = attempt.get("request_send_access") is True
+            send_granted = (
+                request_send_access
+                and GOOGLE_GMAIL_SEND_SCOPE in granted_scopes.split()
+            )
+
+            matches = integration_service.list_active_connections(
+                provider="gmail",
+                business_id=principal.business_id,
+                user_id=principal.user_id,
+                scope="email.read",
+            )
+            matches = [
+                item for item in matches
+                if item.external_account_id == identity["sub"]
+            ]
+            if len(matches) > 1:
+                raise RuntimeError("Multiple active Gmail connections match this account.")
+
+            existing_payload = None
+            connection_id = None
+            if matches:
+                existing = matches[0]
+                connection_id = existing.connection_id
+                existing_payload = integration_service.read_secret_payload(
+                    connection_id=connection_id,
+                    business_id=principal.business_id,
+                    user_id=principal.user_id,
+                )
+
+            refresh_token = tokens.get("refresh_token")
+            if not refresh_token and existing_payload:
+                refresh_token = existing_payload.get("refresh_token")
+            if not isinstance(refresh_token, str) or not refresh_token:
+                raise GoogleOAuthError("Google did not provide a durable Gmail refresh token.")
 
             expires_at = (
                 datetime.now(timezone.utc)
                 + timedelta(seconds=int(tokens["expires_in"]))
             ).isoformat()
-
             secret_payload = {
                 "access_token": tokens["access_token"],
-                "refresh_token": tokens["refresh_token"],
+                "refresh_token": refresh_token,
                 "token_type": tokens["token_type"],
                 "expires_at": expires_at,
-                "granted_scopes": tokens["scope"],
+                "granted_scopes": granted_scopes,
                 "google_subject": identity["sub"],
                 "email": identity["email"],
             }
 
-            connection_id = integration_service.connect(
-                business_id=principal.business_id,
-                user_id=principal.user_id,
-                provider="gmail",
-                external_account_id=identity["sub"],
-                scopes={"email.read"},
-                secret_payload=secret_payload,
-                consent_confirmed=True,
-            )
-        except (GoogleOAuthError, ValueError, PermissionError, RuntimeError):
+            if connection_id is None:
+                scopes = {"email.read"}
+                if send_granted:
+                    scopes.add("email.send")
+                connection_id = integration_service.connect(
+                    business_id=principal.business_id,
+                    user_id=principal.user_id,
+                    provider="gmail",
+                    external_account_id=identity["sub"],
+                    scopes=scopes,
+                    secret_payload=secret_payload,
+                    consent_confirmed=True,
+                )
+            elif send_granted:
+                integration_service.replace_secret_payload_and_grant_permission(
+                    connection_id=connection_id,
+                    business_id=principal.business_id,
+                    user_id=principal.user_id,
+                    expected_payload=existing_payload,
+                    replacement_payload=secret_payload,
+                    scope="email.send",
+                )
+            else:
+                integration_service.replace_secret_payload(
+                    connection_id=connection_id,
+                    business_id=principal.business_id,
+                    user_id=principal.user_id,
+                    expected_payload=existing_payload,
+                    replacement_payload=secret_payload,
+                )
+        except (GoogleOAuthError, ValueError, PermissionError, RuntimeError, KeyError):
             return jsonify({"error": "Google Gmail connection could not be saved."}), 400
 
+        permissions = ["email.read"]
+        if send_granted:
+            permissions.append("email.send")
         return jsonify({
             "connected": True,
             "connection_id": connection_id,
             "provider": "gmail",
             "email": identity["email"],
-            "permissions": ["email.read"],
+            "permissions": permissions,
         }), 200
-
 
     gmail_api = GmailApiClient()
 

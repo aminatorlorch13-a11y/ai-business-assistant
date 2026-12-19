@@ -73,7 +73,7 @@ def test_search_uses_authenticated_tenant_connection(setup_gmail):
         scope="email.read",
     )
     ctx.api.list_messages.assert_called_once_with(
-        "test-access-token",
+        access_token="test-access-token",
         query="from:example.com",
         max_results=10,
     )

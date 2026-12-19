@@ -21,7 +21,7 @@ MAX_SNIPPET_CHARS = 1000
 
 
 class GmailCapabilityHandlers:
-    """Tenant-scoped, strictly read-only Gmail capability operations."""
+    """Tenant-scoped Gmail operations with separately authorised sending."""
 
     def __init__(self, integration_service) -> None:
         if integration_service is None:
@@ -39,7 +39,7 @@ class GmailCapabilityHandlers:
             error=error,
         )
 
-    def _connection_and_token(self, request):
+    def _connection_and_token(self, request, *, required_scope="email.read"):
         actor_id = request.actor_user_id
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise PermissionError("Authenticated Gmail user is required.")
@@ -75,6 +75,7 @@ class GmailCapabilityHandlers:
             connection_id=connection.connection_id,
             business_id=request.business_id,
             user_id=actor_id,
+            required_scope=required_scope,
         )
         return token
 
@@ -102,7 +103,7 @@ class GmailCapabilityHandlers:
 
             token = self._connection_and_token(request)
             result = self._api.list_messages(
-                token,
+                access_token=token,
                 query=query,
                 max_results=count,
             )
@@ -142,7 +143,7 @@ class GmailCapabilityHandlers:
                 raise ValueError("A Gmail message_id is required.")
 
             token = self._connection_and_token(request)
-            message = self._api.get_message(token, message_id.strip())
+            message = self._api.get_message(access_token=token, message_id=message_id.strip())
 
             body = message.get("body_text", "")
             if not isinstance(body, str):
@@ -177,4 +178,76 @@ class GmailCapabilityHandlers:
             )
         except (ValueError, PermissionError, RuntimeError,
                 GmailApiError, GoogleTokenError) as exc:
+            return self._result(request, success=False, error=str(exc))
+
+    def send(self, request: CapabilityExecutionRequest):
+        try:
+            args = self._arguments(
+                request, {"to", "subject", "body_text", "cc", "bcc"}
+            )
+            to = args.get("to")
+            cc = args.get("cc", [])
+            bcc = args.get("bcc", [])
+            subject = args.get("subject")
+            body_text = args.get("body_text")
+
+            def valid_recipients(value, optional=False):
+                if optional and value == []:
+                    return True
+                return (
+                    isinstance(value, list)
+                    and 1 <= len(value) <= 20
+                    and all(
+                        isinstance(item, str)
+                        and item.strip()
+                        and len(item) <= 320
+                        for item in value
+                    )
+                )
+
+            if not valid_recipients(to):
+                raise ValueError("to must contain 1 to 20 email addresses.")
+            if not valid_recipients(cc, optional=True):
+                raise ValueError("cc recipients are invalid.")
+            if not valid_recipients(bcc, optional=True):
+                raise ValueError("bcc recipients are invalid.")
+            if (
+                not isinstance(subject, str)
+                or not subject.strip()
+                or len(subject) > 998
+            ):
+                raise ValueError("Email subject is invalid.")
+            if not isinstance(body_text, str) or not body_text.strip():
+                raise ValueError("Email body is required.")
+            if len(body_text) > MAX_EMAIL_BODY_CHARS:
+                raise ValueError("Email body is too long.")
+
+            token = self._connection_and_token(
+                request, required_scope="email.send"
+            )
+            result = self._api.send_message(
+                access_token=token,
+                to=to,
+                subject=subject,
+                body_text=body_text,
+                cc=cc,
+                bcc=bcc,
+            )
+            return self._result(
+                request,
+                success=True,
+                data={
+                    "status": "accepted_by_google",
+                    "delivery_confirmed": False,
+                    "message_id": result.get("id"),
+                    "thread_id": result.get("thread_id"),
+                },
+            )
+        except (
+            ValueError,
+            PermissionError,
+            RuntimeError,
+            GmailApiError,
+            GoogleTokenError,
+        ) as exc:
             return self._result(request, success=False, error=str(exc))

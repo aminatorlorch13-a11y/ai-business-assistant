@@ -95,7 +95,7 @@ class CapabilityExecutor:
 
         if (
             request.capability.value == "communication"
-            and request.operation in {"gmail_search", "gmail_read"}
+            and request.operation in {"gmail_search", "gmail_read", "gmail_send"}
         ):
             if request.integration != "gmail":
                 raise PermissionError(

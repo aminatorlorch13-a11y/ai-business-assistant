@@ -46,7 +46,12 @@ class IntegrationService:
         self, *, business_id: str, user_id: str, provider: str,
         redirect_uri: str, consent_confirmed: bool,
         ttl_seconds: int = 600,
+        request_send_access: bool = False,
     ) -> dict[str, str]:
+        if not isinstance(request_send_access, bool):
+            raise ValueError("request_send_access must be a boolean.")
+        if request_send_access and provider != "gmail":
+            raise ValueError("Send access is only supported for Gmail.")
         if consent_confirmed is not True:
             raise PermissionError("Explicit user consent is required.")
 
@@ -92,6 +97,7 @@ class IntegrationService:
             key_version=key_version,
             created_at=created_at,
             expires_at=expires_at,
+            request_send_access=request_send_access,
         )
 
         return {
@@ -146,6 +152,7 @@ class IntegrationService:
             "code_verifier": verifier,
             "provider": str(row["provider"]),
             "redirect_uri": str(row["redirect_uri"]),
+            "request_send_access": bool(row.get("request_send_access", 0)),
         }
 
     def connect(
@@ -283,6 +290,59 @@ class IntegrationService:
             expected_key_version=stored_version,
             ciphertext=replacement_ciphertext,
             key_version=getattr(self.cipher, "key_version", "custom"),
+        )
+
+    def replace_secret_payload_and_grant_permission(
+        self, *, connection_id: str, business_id: str, user_id: str,
+        expected_payload: Mapping[str, str],
+        replacement_payload: Mapping[str, str], scope: str,
+    ) -> None:
+        """Encrypt and atomically replace credentials while granting consent."""
+        if not isinstance(expected_payload, Mapping) or not expected_payload:
+            raise ValueError("Expected secret payload is required.")
+        if not isinstance(replacement_payload, Mapping) or not replacement_payload:
+            raise ValueError("Replacement secret payload is required.")
+        for payload in (expected_payload, replacement_payload):
+            if any(
+                not isinstance(key, str) or not key.strip()
+                or not isinstance(value, str) or not value
+                for key, value in payload.items()
+            ):
+                raise ValueError("Secret payload must contain non-empty strings.")
+
+        ciphertext, stored_version = self.repository.get_encrypted_secret(
+            connection_id=connection_id,
+            business_id=business_id,
+            user_id=user_id,
+        )
+        decrypt_for_version = getattr(self.cipher, "decrypt_for_version", None)
+        if callable(decrypt_for_version):
+            plaintext = decrypt_for_version(ciphertext, stored_version)
+        else:
+            expected_version = getattr(self.cipher, "key_version", None)
+            if expected_version is not None and stored_version != expected_version:
+                raise RuntimeError("Stored integration secret uses an unsupported key version.")
+            plaintext = self.cipher.decrypt(ciphertext)
+
+        try:
+            current_payload = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("Stored integration secret is invalid.") from exc
+        if current_payload != dict(expected_payload):
+            raise RuntimeError("Gmail credentials changed; reload before retrying.")
+
+        replacement_ciphertext = self.cipher.encrypt(
+            json.dumps(dict(replacement_payload), separators=(",", ":")).encode("utf-8")
+        )
+        self.repository.replace_oauth_secret_and_grant_permission(
+            connection_id=connection_id,
+            business_id=business_id,
+            user_id=user_id,
+            expected_ciphertext=ciphertext,
+            expected_key_version=stored_version,
+            ciphertext=replacement_ciphertext,
+            key_version=getattr(self.cipher, "key_version", "custom"),
+            scope=scope,
         )
 
     def revoke_permission(

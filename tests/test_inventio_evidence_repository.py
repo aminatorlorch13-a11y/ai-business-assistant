@@ -39,7 +39,7 @@ def make_evidence(**overrides):
 
 
 def test_schema_migrates_and_persists_evidence(tmp_path):
-    assert SCHEMA_VERSION == 47
+    assert SCHEMA_VERSION == 48
     database = make_database(tmp_path)
     repository = SQLiteInventioEvidenceRepository(database)
     evidence = make_evidence(metadata={"origin": "test"})

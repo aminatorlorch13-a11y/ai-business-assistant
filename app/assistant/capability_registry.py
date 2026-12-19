@@ -55,6 +55,7 @@ def build_capability_router(
         registered_handlers[Capability.COMMUNICATION] = {
             "gmail_search": gmail.search,
             "gmail_read": gmail.read,
+        "gmail_send": gmail.send,
         }
     if app_action_handler is not None:
         registered_handlers[Capability.APP] = {

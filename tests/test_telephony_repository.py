@@ -7,7 +7,7 @@ def test_telephony_schema_and_shared_number_persistence(tmp_path):
     database.initialize()
     repository = SQLiteTelephonyRepository(database)
 
-    assert SCHEMA_VERSION == 47
+    assert SCHEMA_VERSION == 48
     with database.connection() as db:
         version = int(db.execute("SELECT value FROM persistence_metadata WHERE key = 'schema_version'").fetchone()[0])
         columns = {

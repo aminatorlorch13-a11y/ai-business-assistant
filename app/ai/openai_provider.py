@@ -84,18 +84,22 @@ class OpenAIHTTPProvider(RawAIProvider):
                         "capability": {
                             "type": "string",
                             "enum": [
-                                "conversation",
-                                "calculator",
-                                "time",
-                                "memory",
-                                "research",
-                                "maps",
-                                "calendar",
-                                "automation",
-                                "communication",
-                                "business_data",
-                                "voice",
-                            ],
+        "conversation",
+        "calculator",
+        "time",
+        "memory",
+        "research",
+        "maps",
+        "weather",
+        "calendar",
+        "automation",
+        "communication",
+        "app",
+        "business_data",
+        "voice",
+        "inventio",
+        "forge"
+],
                         },
                         "operation": {
                             "type": "string",
@@ -163,8 +167,7 @@ Rules:
    "capability", "operation", "arguments", "reason", and "reversible".
 
 4. "capability" must be one of:
-   "conversation", "calculator", "time", "memory", "research", "maps",
-   "calendar", "automation", "communication", "business_data", "voice".
+   "conversation", "calculator", "time", "memory", "research", "maps", "weather", "calendar", "automation", "communication", "app", "business_data", "voice", "inventio", "forge".
 
 5. "operation" identifies the requested operation. It is a proposal only.
    Do not execute it or claim execution.

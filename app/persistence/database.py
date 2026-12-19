@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from typing import Callable, Iterator
 
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 class SQLiteDatabase:
     """Durable SQLite infrastructure with explicit tracked migrations."""
 
@@ -3146,7 +3146,23 @@ def _migrate_v46_to_v47(conn: sqlite3.Connection) -> None:
         END
     """)
 
+def _migrate_v47_to_v48(conn: sqlite3.Connection) -> None:
+    columns = {
+        str(row["name"])
+        for row in conn.execute(
+            "PRAGMA table_info(oauth_authorization_attempts)"
+        ).fetchall()
+    }
+    if "request_send_access" not in columns:
+        conn.execute("""
+            ALTER TABLE oauth_authorization_attempts
+            ADD COLUMN request_send_access INTEGER NOT NULL DEFAULT 0
+            CHECK (request_send_access IN (0, 1))
+        """)
+
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
+    47: _migrate_v47_to_v48,
     46: _migrate_v46_to_v47,
     45: _migrate_v45_to_v46,
     44: _migrate_v44_to_v45,

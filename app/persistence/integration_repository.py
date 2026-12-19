@@ -168,7 +168,11 @@ class SQLiteIntegrationRepository:
         provider: str, redirect_uri: str,
         encrypted_code_verifier: bytes, key_version: str,
         created_at: str, expires_at: str,
+        request_send_access: bool = False,
     ) -> None:
+        if not isinstance(request_send_access, bool):
+            raise ValueError("request_send_access must be a boolean.")
+
         values = (
             _required(state_hash, "state_hash"),
             _required(business_id, "business_id"),
@@ -179,6 +183,7 @@ class SQLiteIntegrationRepository:
             _required(key_version, "key_version"),
             _required(created_at, "created_at"),
             _required(expires_at, "expires_at"),
+            int(request_send_access),
         )
 
         if not isinstance(encrypted_code_verifier, bytes) or not encrypted_code_verifier:
@@ -192,8 +197,8 @@ class SQLiteIntegrationRepository:
                 INSERT INTO oauth_authorization_attempts(
                     state_hash, business_id, user_id, provider,
                     redirect_uri, encrypted_code_verifier, key_version,
-                    created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, expires_at, request_send_access
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, values)
 
     def consume_oauth_attempt(
@@ -204,7 +209,8 @@ class SQLiteIntegrationRepository:
             row = db.execute("""
                 SELECT state_hash, business_id, user_id, provider,
                        redirect_uri, encrypted_code_verifier, key_version,
-                       created_at, expires_at, consumed_at
+                       created_at, expires_at, consumed_at,
+                       request_send_access
                 FROM oauth_authorization_attempts
                 WHERE state_hash = ?
                   AND business_id = ?
@@ -513,6 +519,107 @@ class SQLiteIntegrationRepository:
                     "key_version": new_version,
                 }),
             ))
+
+    def replace_oauth_secret_and_grant_permission(
+        self, *, connection_id: str, business_id: str, user_id: str,
+        expected_ciphertext: bytes, expected_key_version: str,
+        ciphertext: bytes, key_version: str, scope: str,
+    ) -> None:
+        """Atomically replace Gmail credentials and grant a consented scope."""
+        if not isinstance(expected_ciphertext, bytes) or not expected_ciphertext:
+            raise ValueError("Expected encrypted secret is required.")
+        if not isinstance(ciphertext, bytes) or not ciphertext:
+            raise ValueError("Encrypted replacement secret is required.")
+        old_version = _required(expected_key_version, "expected_key_version")
+        new_version = _required(key_version, "key_version")
+        permission_scope = _required(scope, "scope")
+        if permission_scope != "email.send":
+            raise ValueError("Only Gmail send permission can be granted here.")
+
+        timestamp = _now()
+        with self.database.transaction() as db:
+            owner = db.execute("""
+                SELECT provider FROM integration_connections
+                WHERE connection_id = ? AND business_id = ?
+                  AND user_id = ? AND status = 'active'
+            """, (connection_id, business_id, user_id)).fetchone()
+            if owner is None or owner["provider"] != "gmail":
+                raise PermissionError("Active tenant-owned Gmail connection required.")
+
+            updated = db.execute("""
+                UPDATE integration_secrets
+                SET encrypted_payload = ?, key_version = ?, updated_at = ?
+                WHERE connection_id = ? AND business_id = ?
+                  AND encrypted_payload = ? AND key_version = ?
+            """, (
+                ciphertext, new_version, timestamp, connection_id,
+                business_id, expected_ciphertext, old_version,
+            ))
+            if updated.rowcount != 1:
+                raise RuntimeError(
+                    "Gmail credentials changed; reload before retrying."
+                )
+
+            existing = db.execute("""
+                SELECT permission_id, revoked_at
+                FROM integration_permissions
+                WHERE connection_id = ? AND business_id = ?
+                  AND user_id = ? AND scope = ?
+            """, (
+                connection_id, business_id, user_id, permission_scope,
+            )).fetchone()
+
+            granted = existing is None or existing["revoked_at"] is not None
+            if existing is None:
+                db.execute("""
+                    INSERT INTO integration_permissions(
+                        permission_id, connection_id, business_id, user_id,
+                        scope, granted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    str(uuid4()), connection_id, business_id, user_id,
+                    permission_scope, timestamp,
+                ))
+            elif granted:
+                db.execute("""
+                    UPDATE integration_permissions
+                    SET granted_at = ?, revoked_at = NULL
+                    WHERE permission_id = ? AND connection_id = ?
+                      AND business_id = ? AND user_id = ?
+                """, (
+                    timestamp, existing["permission_id"], connection_id,
+                    business_id, user_id,
+                ))
+
+            db.execute("""
+                INSERT INTO integration_audit_events(
+                    event_id, business_id, user_id, connection_id,
+                    event_type, created_at, details_json
+                ) VALUES (?, ?, ?, ?, 'oauth_credentials_upgraded', ?, ?)
+            """, (
+                str(uuid4()), business_id, user_id, connection_id,
+                timestamp, json.dumps({
+                    "provider": "gmail",
+                    "key_version": new_version,
+                    "permission_granted": granted,
+                    "scope": permission_scope,
+                }),
+            ))
+
+            if granted:
+                db.execute("""
+                    INSERT INTO integration_audit_events(
+                        event_id, business_id, user_id, connection_id,
+                        event_type, created_at, details_json
+                    ) VALUES (?, ?, ?, ?, 'permission_granted', ?, ?)
+                """, (
+                    str(uuid4()), business_id, user_id, connection_id,
+                    timestamp, json.dumps({
+                        "provider": "gmail",
+                        "scope": permission_scope,
+                        "source": "google_oauth_consent",
+                    }),
+                ))
 
     def rotate_encrypted_secret(
         self, *, connection_id: str, business_id: str, user_id: str,

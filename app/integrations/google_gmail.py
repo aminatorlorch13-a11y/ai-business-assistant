@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import json
 import re
+from email.message import EmailMessage
+from email.utils import parseaddr
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -106,7 +108,81 @@ def _headers(payload: dict) -> dict[str, str]:
 
 
 class GmailApiClient:
-    """Read-only Gmail API client. It has no send, modify, or delete methods."""
+    """Gmail search, read, and plain-text send client; no modify/delete methods."""
+
+    def send_message(
+        self, *, access_token: str, to: list[str], subject: str,
+        body_text: str, cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+    ) -> dict:
+        """Submit one plain-text email; a timeout can leave acceptance unknown."""
+        if not isinstance(access_token, str) or not access_token:
+            raise GmailApiError("Gmail send access is unavailable.")
+        if not isinstance(subject, str) or not subject.strip() or len(subject) > 250 or "\r" in subject or "\n" in subject:
+            raise ValueError("Email subject is invalid.")
+        if not isinstance(body_text, str) or not body_text.strip() or len(body_text.encode("utf-8")) > 100_000:
+            raise ValueError("Email body must be plain text and under 100 KB.")
+
+        def checked(values, field):
+            if not isinstance(values, list) or len(values) > 20:
+                raise ValueError(f"Email {field} recipients are invalid.")
+            result = []
+            for value in values:
+                if not isinstance(value, str) or len(value) > 254 or "\r" in value or "\n" in value:
+                    raise ValueError(f"Email {field} recipient is invalid.")
+                display, address = parseaddr(value)
+                if display or address != value.strip() or not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+", address):
+                    raise ValueError(f"Email {field} recipient is invalid.")
+                result.append(address)
+            return result
+
+        recipients = checked(to, "To")
+        cc_list = checked(cc or [], "Cc")
+        bcc_list = checked(bcc or [], "Bcc")
+        if not recipients or len(recipients) + len(cc_list) + len(bcc_list) > 20:
+            raise ValueError("Email must have 1 to 20 valid recipients.")
+
+        message = EmailMessage()
+        message["To"] = ", ".join(recipients)
+        if cc_list:
+            message["Cc"] = ", ".join(cc_list)
+        if bcc_list:
+            message["Bcc"] = ", ".join(bcc_list)
+        message["Subject"] = subject.strip()
+        message.set_content(body_text)
+        raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii").rstrip("=")
+        request = urllib.request.Request(
+            GMAIL_API_ROOT + "/messages/send",
+            data=json.dumps({"raw": raw}, separators=(",", ":")).encode("utf-8"),
+            headers={
+                "Authorization": "Bearer " + access_token,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                payload = _read_json(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise GmailApiError("Google rejected the Gmail access token.") from exc
+            if exc.code == 403:
+                raise GmailApiError("Google denied Gmail send access.") from exc
+            if exc.code == 429:
+                raise GmailApiError("Gmail rate limit reached. Do not retry automatically.") from exc
+            raise GmailApiError("Gmail send request failed. Do not retry automatically.") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise GmailApiError("Gmail send outcome is unknown. Do not retry automatically.") from exc
+
+        message_id = payload.get("id")
+        thread_id = payload.get("threadId")
+        if not isinstance(message_id, str) or not message_id or len(message_id) > 256:
+            raise GmailApiError("Google returned no verifiable Gmail send receipt.")
+        return {
+            "id": message_id,
+            "thread_id": thread_id if isinstance(thread_id, str) else None,
+        }
 
     def list_messages(
         self, *, access_token: str, query: str = "",

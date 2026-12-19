@@ -367,7 +367,7 @@ def build_production_capability_composition(
                     {"verify_evidence_integrity", "research"}
                 ),
                 Capability.COMMUNICATION: frozenset(
-                    {"gmail_search", "gmail_read"}
+                    {"gmail_search", "gmail_read", "gmail_send"}
                 ),
                 Capability.APP: frozenset({"whatsapp_send_message"}),
                 Capability.RESEARCH: frozenset({"search"}),
@@ -384,7 +384,7 @@ def build_production_capability_composition(
                     {"verify_evidence_integrity", "research"}
                 ),
                 Capability.COMMUNICATION: frozenset(
-                    {"gmail_search", "gmail_read"}
+                    {"gmail_search", "gmail_read", "gmail_send"}
                 ),
                 Capability.APP: frozenset({"whatsapp_send_message"}),
                 Capability.RESEARCH: frozenset({"search"}),
@@ -394,6 +394,7 @@ def build_production_capability_composition(
                 Capability.MEMORY: frozenset(
                     {"save", "get", "list"}
                 ),
+                Capability.COMMUNICATION: frozenset({"gmail_send"}),
             },
         }
     )
@@ -415,6 +416,7 @@ def build_production_capability_composition(
             Capability.COMMUNICATION: {
                 "gmail_search": False,
                 "gmail_read": False,
+                "gmail_send": True,
             },
             Capability.APP: {
                 "whatsapp_send_message": True,

@@ -84,8 +84,7 @@ Rules:
    "capability", "operation", "arguments", "reason", and "reversible".
 
 4. "capability" must be one of the application capabilities:
-   "conversation", "calculator", "time", "memory", "research", "maps",
-   "calendar", "automation", "communication", "business_data", "voice".
+   "conversation", "calculator", "time", "memory", "research", "maps", "weather", "calendar", "automation", "communication", "app", "business_data", "voice", "inventio", "forge".
 
 5. "operation" identifies the requested operation. Do not claim that the
    operation has executed. Do not include handlers, functions, tools,

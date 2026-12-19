@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.integrations.google_protocol import (
     GOOGLE_GMAIL_READ_SCOPE,
+    GOOGLE_GMAIL_SEND_SCOPE,
     GOOGLE_TOKEN_ENDPOINT,
     read_google_json_response,
 )
@@ -18,8 +19,14 @@ class GoogleTokenError(RuntimeError):
 
 
 def exchange_google_refresh_token(
-    *, refresh_token: str, client_id: str, client_secret: str,
+    *,
+    refresh_token: str,
+    client_id: str,
+    client_secret: str,
+    required_google_scope: str = GOOGLE_GMAIL_READ_SCOPE,
 ) -> dict:
+    if required_google_scope not in (GOOGLE_GMAIL_READ_SCOPE, GOOGLE_GMAIL_SEND_SCOPE):
+        raise ValueError("Unsupported Google Gmail scope.")
     if not all(isinstance(value, str) and value for value in (
         refresh_token, client_id, client_secret,
     )):
@@ -62,7 +69,7 @@ def exchange_google_refresh_token(
     if granted_scope is not None:
         if (
             not isinstance(granted_scope, str)
-            or GOOGLE_GMAIL_READ_SCOPE not in granted_scope.split()
+            or required_google_scope not in granted_scope.split()
         ):
             raise GoogleTokenError(
                 "Google refresh response did not retain Gmail read access."
@@ -83,8 +90,15 @@ class GoogleGmailTokenManager:
         self.client_secret = client_secret
 
     def get_valid_access_token(
-        self, *, connection_id: str, business_id: str, user_id: str,
+        self,
+        *,
+        connection_id: str,
+        business_id: str,
+        user_id: str,
+        required_scope: str = "email.read",
     ) -> str:
+        if required_scope not in ("email.read", "email.send"):
+            raise ValueError("Unsupported local Gmail permission.")
         service = self.integration_service
         connection = service.repository.get_connection(
             connection_id=connection_id,
@@ -102,6 +116,20 @@ class GoogleGmailTokenManager:
             scope="email.read",
         ):
             raise PermissionError("Gmail read permission is not active.")
+
+        if required_scope == "email.send" and not service.has_permission(
+            connection_id=connection_id,
+            business_id=business_id,
+            user_id=user_id,
+            scope="email.send",
+        ):
+            raise PermissionError("Gmail send permission is not active.")
+
+        required_google_scope = (
+            GOOGLE_GMAIL_SEND_SCOPE
+            if required_scope == "email.send"
+            else GOOGLE_GMAIL_READ_SCOPE
+        )
 
         payload = service.read_secret_payload(
             connection_id=connection_id,
@@ -127,6 +155,15 @@ class GoogleGmailTokenManager:
             raise GoogleTokenError("Stored Gmail token expiry is invalid.") from exc
 
         now = datetime.now(timezone.utc)
+        if required_scope == "email.send":
+            stored_scopes = payload.get("granted_scopes", "")
+            if (
+                not isinstance(stored_scopes, str)
+                or required_google_scope not in stored_scopes.split()
+            ):
+                raise PermissionError(
+                    "Google Gmail send consent is missing. Reauthorise Gmail."
+                )
         if expiry > now + timedelta(seconds=90):
             return access_token
 
@@ -134,6 +171,7 @@ class GoogleGmailTokenManager:
             refresh_token=refresh_token,
             client_id=self.client_id,
             client_secret=self.client_secret,
+            required_google_scope=required_google_scope,
         )
 
         new_refresh_token = refreshed.get("refresh_token") or refresh_token
@@ -146,7 +184,7 @@ class GoogleGmailTokenManager:
 
         if (
             not isinstance(new_scope, str)
-            or GOOGLE_GMAIL_READ_SCOPE not in new_scope.split()
+            or required_google_scope not in new_scope.split()
         ):
             raise GoogleTokenError(
                 "Google refresh did not retain the required Gmail read permission."
