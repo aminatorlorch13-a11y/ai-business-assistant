@@ -687,9 +687,11 @@ def test_process_forge_worker_starts_once_and_registers_shutdown(monkeypatch):
 
     composition = FakeComposition()
     processor = object()
+    database = SQLiteDatabase("data/test-forge-worker-starts-once.sqlite3")
     registered = []
 
     monkeypatch.setattr(web_application, "_forge_runner", None)
+    monkeypatch.setattr(web_application, "_forge_runners", {})
     monkeypatch.setattr(
         web_application.atexit,
         "register",
@@ -697,13 +699,13 @@ def test_process_forge_worker_starts_once_and_registers_shutdown(monkeypatch):
     )
     monkeypatch.setenv("AMINATION_FORGE_WORKER_ENABLED", "true")
 
-    web_application._ensure_process_forge_worker(composition, processor)
-    web_application._ensure_process_forge_worker(composition, processor)
+    web_application._ensure_process_forge_worker(composition, processor, database)
+    web_application._ensure_process_forge_worker(composition, processor, database)
 
     assert len(composition.calls) == 1
     assert composition.calls[0][0] is processor
     assert composition.calls[0][1] == {
-        "worker_id": f"web-forge-{web_application.os.getpid()}",
+        "worker_id": f"web-forge-{web_application.os.getpid()}-{__import__('hashlib').sha256(str(database.path.expanduser().resolve()).encode()).hexdigest()[:16]}",
         "lease_seconds": 300,
         "poll_interval": 1.0,
     }
@@ -716,14 +718,17 @@ def test_process_forge_worker_respects_disabled_environment(monkeypatch):
             raise AssertionError("Disabled worker must not start.")
 
     monkeypatch.setattr(web_application, "_forge_runner", None)
+    monkeypatch.setattr(web_application, "_forge_runners", {})
     monkeypatch.setenv("AMINATION_FORGE_WORKER_ENABLED", "false")
 
     web_application._ensure_process_forge_worker(
         FakeComposition(),
         object(),
+        SQLiteDatabase("data/test-forge-worker-disabled.sqlite3"),
     )
 
     assert web_application._forge_runner is None
+    assert web_application._forge_runners == {}
 
 
 def test_process_forge_worker_restarts_if_previous_runner_stopped(monkeypatch):
@@ -745,11 +750,14 @@ def test_process_forge_worker_restarts_if_previous_runner_stopped(monkeypatch):
 
     composition = FakeComposition()
     registered = []
+    database = SQLiteDatabase("data/test-forge-worker-restart.sqlite3")
+    database_key = str(database.path.resolve())
 
+    monkeypatch.setattr(web_application, "_forge_runner", None)
     monkeypatch.setattr(
         web_application,
-        "_forge_runner",
-        FakeRunner(running=False),
+        "_forge_runners",
+        {database_key: FakeRunner(running=False)},
     )
     monkeypatch.setattr(
         web_application.atexit,
@@ -758,11 +766,49 @@ def test_process_forge_worker_restarts_if_previous_runner_stopped(monkeypatch):
     )
     monkeypatch.setenv("AMINATION_FORGE_WORKER_ENABLED", "1")
 
-    web_application._ensure_process_forge_worker(composition, object())
+    web_application._ensure_process_forge_worker(composition, object(), database)
 
     assert len(composition.runners) == 1
     assert web_application._forge_runner is composition.runners[0][2]
     assert registered == [web_application._forge_runner.stop]
+
+
+def test_process_forge_worker_starts_separately_for_each_database(monkeypatch):
+    class FakeRunner:
+        is_running = True
+
+        def stop(self):
+            pass
+
+    class FakeComposition:
+        def __init__(self):
+            self.calls = []
+
+        def start_brain_forge_worker(self, processor, **kwargs):
+            runner = FakeRunner()
+            self.calls.append((processor, kwargs, runner))
+            return runner
+
+    composition = FakeComposition()
+    registered = []
+    database_one = SQLiteDatabase("data/test-forge-worker-tenant-one.sqlite3")
+    database_two = SQLiteDatabase("data/test-forge-worker-tenant-two.sqlite3")
+
+    monkeypatch.setattr(web_application, "_forge_runner", None)
+    monkeypatch.setattr(web_application, "_forge_runners", {})
+    monkeypatch.setattr(
+        web_application.atexit,
+        "register",
+        lambda callback: registered.append(callback),
+    )
+    monkeypatch.setenv("AMINATION_FORGE_WORKER_ENABLED", "true")
+
+    web_application._ensure_process_forge_worker(composition, object(), database_one)
+    web_application._ensure_process_forge_worker(composition, object(), database_two)
+
+    assert len(composition.calls) == 2
+    assert len(web_application._forge_runners) == 2
+    assert len(registered) == 2
 
 
 def _forge_test_create_logged_in_business(client, email, business_name):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from flask import current_app
 import atexit
+import hashlib
 import threading
 
 import base64
@@ -1914,30 +1915,39 @@ def create_app(
 
 _forge_runner_lock = threading.Lock()
 _forge_runner = None
+_forge_runners: dict[str, object] = {}
 
 
 def _ensure_process_forge_worker(
     capability_composition,
     processor: StructuredAssistantProcessor,
+    database: SQLiteDatabase,
 ) -> None:
-    """Start at most one production Forge worker in this process."""
+    """Start one production Forge worker per authoritative database."""
     global _forge_runner
 
     enabled = os.getenv("AMINATION_FORGE_WORKER_ENABLED", "true")
     if enabled.strip().lower() not in {"1", "true", "yes", "on"}:
         return
 
+    database_key = str(database.path.expanduser().resolve())
+
     with _forge_runner_lock:
-        if _forge_runner is not None and _forge_runner.is_running:
+        existing = _forge_runners.get(database_key)
+        if existing is not None and existing.is_running:
+            _forge_runner = existing
             return
 
-        _forge_runner = capability_composition.start_brain_forge_worker(
+        runner = capability_composition.start_brain_forge_worker(
             processor,
-            worker_id=f"web-forge-{os.getpid()}",
+            worker_id=f"web-forge-{os.getpid()}-{hashlib.sha256(database_key.encode()).hexdigest()[:16]}",
             lease_seconds=300,
             poll_interval=1.0,
         )
-        atexit.register(_forge_runner.stop)
+        _forge_runners[database_key] = runner
+        _forge_runner = runner
+        atexit.register(runner.stop)
+
 
 
 def _production_runtime_builder(
@@ -1989,6 +1999,7 @@ def _production_runtime_builder(
     _ensure_process_forge_worker(
         capability_composition,
         processor,
+    database,
     )
 
     confirmation_repository = SQLiteCapabilityConfirmationRepository(
