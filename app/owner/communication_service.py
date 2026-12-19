@@ -17,6 +17,7 @@ from app.persistence.communication_repository import (
     CHANNELS,
     SQLiteCommunicationRepository,
 )
+from app.whatsapp.provisioning_verifier import MetaWhatsAppIdentityProvisioningVerifier
 
 
 def _now() -> str:
@@ -345,15 +346,22 @@ class OwnerCommunicationService:
         self, principal, business_id: str, *,
         provider: str, assigned_identity: str,
         provider_reference: str,
+        identity_verifier=None,
     ) -> None:
         business_id = self._owner(principal, business_id)
         provider = _required(provider, "provider")
         assigned_identity = _required(assigned_identity, "assigned_identity")
         provider_reference = _required(provider_reference, "provider_reference")
 
-        if self.identity_verifier is None:
+        verifier = self.identity_verifier
+        if identity_verifier is not None:
+            if type(identity_verifier) is not MetaWhatsAppIdentityProvisioningVerifier:
+                raise PermissionError("An untrusted identity verifier was supplied.")
+            verifier = identity_verifier
+
+        if verifier is None:
             raise RuntimeError("A trusted tenant identity verifier is not configured.")
-        if not self.identity_verifier.verify_assignment(
+        if not verifier.verify_assignment(
             business_id=business_id,
             provider=provider,
             assigned_identity=assigned_identity,

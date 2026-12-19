@@ -447,3 +447,42 @@ body.ls-body {
     outline: 2px solid #f0d98b;
     outline-offset: 3px;
 }
+
+
+/* Website speech input */
+.ls-chat-form .ls-mic-button {
+    flex: 0 0 auto;
+    padding: 13px 15px;
+    color: #dceaf2;
+    background: #172633;
+    border: 1px solid rgba(110, 190, 220, .28);
+    border-radius: 11px;
+    white-space: nowrap;
+}
+
+.ls-chat-form .ls-mic-button.is-listening {
+    color: #fff;
+    background: #8d2938;
+    border-color: #e65b70;
+    box-shadow: 0 0 0 3px rgba(230, 91, 112, .13);
+}
+
+.ls-chat-form .ls-mic-button:disabled {
+    opacity: .45;
+    cursor: not-allowed;
+}
+
+.ls-voice-status {
+    min-height: 1.3em;
+    margin: 9px 0 0;
+    color: #8295a4;
+    font-size: .72rem;
+    line-height: 1.5;
+}
+
+@media (max-width: 520px) {
+    .ls-chat-form .ls-mic-button {
+        padding: 13px 10px;
+        font-size: .82rem;
+    }
+}

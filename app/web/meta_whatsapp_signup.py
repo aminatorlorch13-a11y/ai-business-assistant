@@ -10,13 +10,14 @@ from app.whatsapp.embedded_signup import (
     MetaEmbeddedSignupError,
     MetaEmbeddedSignupService,
 )
+from app.whatsapp.provisioning_verifier import MetaWhatsAppIdentityProvisioningVerifier
 
 PROVIDER = "whatsapp_business"
 SCOPES = {"profile.read", "messages.read", "messages.send"}
 CALLBACK_PATH = "/api/integrations/meta/whatsapp/callback"
 
 
-def create_meta_whatsapp_signup_blueprint(*, integration_service, memberships):
+def create_meta_whatsapp_signup_blueprint(*, integration_service, memberships, communication_service=None):
     blueprint = Blueprint("meta_whatsapp_signup", __name__)
 
     def principal_and_role():
@@ -158,6 +159,11 @@ def create_meta_whatsapp_signup_blueprint(*, integration_service, memberships):
                 },
                 consent_confirmed=True,
             )
+            if communication_service is not None:
+                saved["identity_verifier"] = MetaWhatsAppIdentityProvisioningVerifier(
+                    access_token=token,
+                    graph_api_version=meta.graph_api_version,
+                )
 
         try:
             signup = MetaEmbeddedSignupService(
@@ -173,6 +179,23 @@ def create_meta_whatsapp_signup_blueprint(*, integration_service, memberships):
         except (MetaEmbeddedSignupError, ValueError, PermissionError, RuntimeError):
             return jsonify({"error": "Meta WhatsApp connection could not be verified or saved."}), 400
 
+        communication_identity = "not_configured"
+        if communication_service is not None:
+            try:
+                communication_service.activate_tenant_identity(
+                    principal,
+                    principal.business_id,
+                    provider="meta",
+                    assigned_identity=result.phone_number_id,
+                    provider_reference=result.waba_id,
+                    identity_verifier=saved.get("identity_verifier"),
+                )
+            except (ValueError, PermissionError, RuntimeError):
+                return jsonify({
+                    "error": "Meta connected, but its communication identity could not be activated."
+                }), 503
+            communication_identity = "active"
+
         connection_id = saved.get("connection_id")
         if not connection_id:
             return jsonify({"error": "Meta connection was not durably saved."}), 500
@@ -187,6 +210,7 @@ def create_meta_whatsapp_signup_blueprint(*, integration_service, memberships):
             "verified_name": result.verified_name,
             "permissions": sorted(SCOPES),
             "sender_binding": "not_created",
+            "communication_identity": communication_identity,
         }), 200
 
 

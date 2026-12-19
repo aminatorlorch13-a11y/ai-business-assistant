@@ -88,4 +88,5 @@ def clear_session_cookie(response):
 
 def _secure_cookies() -> bool:
     import os
-    return os.getenv("WEB_SECURE_COOKIES", "false").strip().lower() == "true"
+    default = "true" if os.getenv("APP_ENV", "development").strip().lower() == "production" else "false"
+    return os.getenv("WEB_SECURE_COOKIES", default).strip().lower() == "true"

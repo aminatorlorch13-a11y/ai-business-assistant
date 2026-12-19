@@ -140,4 +140,74 @@ class OwnerAttentionService:
                 event_id=event.event_id,
             )
 
+
         return event
+
+    def build_owner_briefing(self, principal, business_id, *, limit=50):
+        """Build an authenticated, tenant-scoped report of owner attention."""
+        from datetime import datetime, timezone
+
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Briefing limit must be between 1 and 100.")
+
+        user_id = self.lifestyle.identity(principal, business_id)
+        events = self.events.list_events(
+            business_id, user_id, limit=limit,
+        )
+
+        sections = {
+            "delivery_confirmed": [],
+            "owner_acknowledged": [],
+            "failed_or_not_delivered": [],
+            "waiting_or_deferred": [],
+        }
+        destinations = {
+            "delivered": "delivery_confirmed",
+            "acknowledged": "owner_acknowledged",
+            "failed": "failed_or_not_delivered",
+            "queued": "waiting_or_deferred",
+            "deferred": "waiting_or_deferred",
+            "briefing": "waiting_or_deferred",
+        }
+
+        for event in events:
+            section = destinations.get(event.status)
+            if section is None:
+                continue
+
+            sections[section].append({
+                "event_id": event.event_id,
+                "type": event.event_type,
+                "severity": event.severity,
+                "title": event.title,
+                "details": event.details,
+                "action": event.action,
+                "status": event.status,
+                "decision_reason": event.reason,
+                "quiet_hours_active": event.quiet_hours_active,
+                "created_at": event.created_at,
+                "updated_at": event.updated_at,
+                "delivered_at": event.delivered_at,
+                "acknowledged_at": event.acknowledged_at,
+                "failure_reason": event.failure_reason,
+                "attempts": event.attempts,
+            })
+
+        counts = {
+            name: len(items)
+            for name, items in sections.items()
+        }
+
+        return {
+            "business_id": business_id,
+            "owner_user_id": user_id,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "events_included": sum(counts.values()),
+            "counts": counts,
+            "sections": sections,
+            "limitations": [
+                "Delivery confirmation does not prove that the underlying business task was completed.",
+                "Owner acknowledgement does not by itself prove that an issue was resolved.",
+                "Only recorded attention events are included; unrecorded activity cannot be reported.",
+            ],
+        }

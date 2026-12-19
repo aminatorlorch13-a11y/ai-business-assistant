@@ -422,6 +422,9 @@ def test_failed_execution_does_not_record_conversation_history():
     executor.execute.side_effect = RuntimeError(
         "Business execution failed."
     )
+    executor.execute_with_assessment.side_effect = (
+        lambda request, *, tenant: executor.execute(request, tenant=tenant)
+    )
 
     orchestrator, confirmation_directory = make_structured_orchestrator(
         business,

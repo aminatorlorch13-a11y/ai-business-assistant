@@ -40,21 +40,21 @@ class SQLiteOwnerLifestyleRepository:
                 INSERT INTO owner_lifestyle_preferences (
                     business_id,user_id,timezone,wake_time,sleep_time,work_start,work_end,
                     quiet_start,quiet_end,briefing_enabled,briefing_time,initiative_level,
-                    personality,preferred_channels,critical_alerts_during_quiet,created_at,updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    personality,preferred_form_of_address,preferred_channels,critical_alerts_during_quiet,created_at,updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(business_id,user_id) DO UPDATE SET
                     timezone=excluded.timezone,wake_time=excluded.wake_time,
                     sleep_time=excluded.sleep_time,work_start=excluded.work_start,
                     work_end=excluded.work_end,quiet_start=excluded.quiet_start,
                     quiet_end=excluded.quiet_end,briefing_enabled=excluded.briefing_enabled,
                     briefing_time=excluded.briefing_time,initiative_level=excluded.initiative_level,
-                    personality=excluded.personality,preferred_channels=excluded.preferred_channels,
+                    personality=excluded.personality,preferred_form_of_address=excluded.preferred_form_of_address,preferred_channels=excluded.preferred_channels,
                     critical_alerts_during_quiet=excluded.critical_alerts_during_quiet,
                     updated_at=excluded.updated_at
             """, (
                 p.business_id,p.user_id,p.timezone,p.wake_time,p.sleep_time,p.work_start,
                 p.work_end,p.quiet_start,p.quiet_end,int(p.briefing_enabled),p.briefing_time,
-                p.initiative_level,p.personality,json.dumps(p.preferred_channels),
+                p.initiative_level,p.personality,p.preferred_form_of_address,json.dumps(p.preferred_channels),
                 int(p.critical_alerts_during_quiet),p.created_at or now,now,
             ))
         return self.get(p.business_id, p.user_id)
@@ -122,14 +122,14 @@ class SQLiteOwnerLifestyleRepository:
                         UPDATE owner_lifestyle_preferences SET
                             timezone=?,wake_time=?,sleep_time=?,work_start=?,work_end=?,
                             quiet_start=?,quiet_end=?,briefing_enabled=?,briefing_time=?,
-                            initiative_level=?,personality=?,preferred_channels=?,
+                            initiative_level=?,personality=?,preferred_form_of_address=?,preferred_channels=?,
                             critical_alerts_during_quiet=?,updated_at=?
                         WHERE business_id=? AND user_id=?
                     """, (
                         current.timezone,current.wake_time,current.sleep_time,current.work_start,
                         current.work_end,current.quiet_start,current.quiet_end,
                         int(current.briefing_enabled),current.briefing_time,current.initiative_level,
-                        current.personality,json.dumps(current.preferred_channels),
+                        current.personality,current.preferred_form_of_address,json.dumps(current.preferred_channels),
                         int(current.critical_alerts_during_quiet),now,business_id,user_id,
                     ))
                 conn.execute("""

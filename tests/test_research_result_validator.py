@@ -210,3 +210,45 @@ def test_validator_rejects_malformed_http_urls(url):
         match="HTTP",
     ):
         ResearchResultValidator().validate(result)
+
+
+def test_validator_accepts_finding_attributed_to_included_source():
+    source = make_source()
+    finding = ResearchFinding(
+        statement="Demand increased.",
+        significance="This may indicate growth.",
+        source_url=source.url,
+    )
+    result = make_result(findings=(finding,), sources=(source,))
+
+    assert ResearchResultValidator().validate(result) is result
+
+
+def test_validator_rejects_finding_attributed_to_unknown_source():
+    finding = ResearchFinding(
+        statement="Demand increased.",
+        significance="This may indicate growth.",
+        source_url="https://other.example/report",
+    )
+    result = make_result(findings=(finding,))
+
+    with pytest.raises(ValueError, match="must match a source"):
+        ResearchResultValidator().validate(result)
+
+
+def test_finding_source_url_is_optional_for_legacy_callers():
+    finding = ResearchFinding(
+        statement="Demand increased.",
+        significance="This may indicate growth.",
+    )
+
+    assert finding.source_url is None
+
+
+def test_finding_rejects_empty_source_url():
+    with pytest.raises(ValueError, match="source_url cannot be empty"):
+        ResearchFinding(
+            statement="Demand increased.",
+            significance="This may indicate growth.",
+            source_url=" ",
+        )

@@ -203,7 +203,7 @@ class AssistantConversationCoordinator(ConversationCoordinator):
         response = self._orchestrator.handle(
             AssistantMessage(
                 business_id=self._business.business_id,
-                content="[voice confirmation]",
+                content="yes",
             ),
             tenant=self._tenant,
             channel="voice",

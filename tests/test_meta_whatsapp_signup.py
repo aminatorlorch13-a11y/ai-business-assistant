@@ -45,6 +45,19 @@ class FakeIntegrationService:
         return "connection-1"
 
 
+class FakeCommunicationService:
+    def __init__(self):
+        self.activations = []
+
+    def activate_tenant_identity(self, principal, business_id, **kwargs):
+        self.activations.append({
+            "user_id": principal.user_id,
+            "business_id": business_id,
+            **kwargs,
+        })
+
+
+
 @pytest.fixture
 def setup_app(monkeypatch):
     monkeypatch.setenv("META_APP_ID", "123456")
@@ -57,12 +70,14 @@ def setup_app(monkeypatch):
     )
 
     integration = FakeIntegrationService()
+    communication = FakeCommunicationService()
     app = Flask(__name__)
     app.config.update(TESTING=True, SECRET_KEY="test-secret")
     app.register_blueprint(
         routes.create_meta_whatsapp_signup_blueprint(
             integration_service=integration,
             memberships=FakeMemberships(),
+            communication_service=communication,
         )
     )
 
@@ -76,6 +91,7 @@ def setup_app(monkeypatch):
         else:
             g.principal = None
 
+    app.extensions['test_communication_service'] = communication
     client = app.test_client()
     client.set_cookie("assistant_csrf", "csrf-token")
     return app, client, integration
@@ -238,6 +254,23 @@ def test_callback_success_persists_token_and_returns_no_token(monkeypatch, setup
     assert body["connected"] is True
     assert body["connection_id"] == "connection-1"
     assert body["sender_binding"] == "not_created"
+    assert body["communication_identity"] == "active"
+    communication = client.application.extensions["test_communication_service"]
+    assert len(communication.activations) == 1
+    activation = communication.activations[0]
+    assert {
+        key: value for key, value in activation.items()
+        if key != "identity_verifier"
+    } == {
+        "user_id": "user-1",
+        "business_id": "business-1",
+        "provider": "meta",
+        "assigned_identity": "333444",
+        "provider_reference": "111222",
+    }
+    assert type(activation["identity_verifier"]) is (
+        routes.MetaWhatsAppIdentityProvisioningVerifier
+    )
     assert "access_token" not in body
     assert len(integration.connected) == 1
     saved = integration.connected[0]

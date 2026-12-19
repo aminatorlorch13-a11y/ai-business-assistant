@@ -40,7 +40,7 @@ function wireAuthForm(id,url){
                 body:JSON.stringify(Object.fromEntries(f))
             });
 
-            location.href='/dashboard';
+            location.replace('/dashboard');
         }catch(x){
             error.textContent=x.message;
         }
@@ -61,7 +61,7 @@ function wireSignupForm(){
                 body:JSON.stringify(Object.fromEntries(f))
             });
 
-            location.href='/login';
+            location.replace('/dashboard');
         }catch(x){
             error.textContent=x.message;
         }
@@ -77,6 +77,7 @@ function addMessage(who,text){
 
     box.appendChild(div);
     box.scrollTop=box.scrollHeight;
+    return div;
 }
 
 
@@ -179,6 +180,7 @@ function stopAssistantSpeech() {
         dispatchAssistantAudioLevel(0);
     }
 }
+
 
 async function playAssistantSpeech(data, audioContext, requestId) {
     if (
@@ -305,12 +307,298 @@ async function playAssistantSpeech(data, audioContext, requestId) {
 
 function wireDashboard(){
     document.getElementById('logout').onclick=async()=>{
+        const button=document.getElementById('logout');
+        const error=document.getElementById('assistant-error');
+        button.disabled=true;
         try{
             await api('/api/auth/logout',{method:'POST'});
-        }finally{
-            location.href='/login';
+            location.replace('/');
+        }catch(e){
+            if(error) error.textContent=e.message;
+            button.disabled=false;
         }
     };
+
+    const assistantForm = document.getElementById('assistant-form');
+    const messageInput = assistantForm.querySelector('input[name="message"]');
+    const microphoneButton = document.getElementById('assistant-mic');
+    const voiceStatus = document.getElementById('assistant-voice-status');
+    async function requestDashboardGreeting() {
+        const requestId = ++speechRequestSequence;
+        stopAssistantSpeech();
+        dispatchAssistantState('processing');
+        voiceStatus.textContent = 'Preparing your greeting...';
+
+        try {
+            const data = await api('/api/assistant/greeting', {
+                method: 'POST',
+                body: JSON.stringify({
+                    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || null
+                })
+            });
+
+            if (requestId !== speechRequestSequence) return;
+            if (typeof data.message !== 'string' || !data.message.trim()) {
+                throw new Error('Amination did not return a greeting.');
+            }
+
+            document.querySelectorAll('#messages .message.assistant').forEach(item => {
+                if (!item.textContent.trim()) item.remove();
+            });
+            addMessage('assistant', data.message);
+
+            if (data.speech_available === true) {
+                try {
+                    await playAssistantSpeech(
+                        data,
+                        prepareSpeechAudioContext(),
+                        requestId
+                    );
+                    voiceStatus.textContent = 'Greeting delivered with ElevenLabs.';
+                } catch (speechError) {
+                    voiceStatus.textContent =
+                        'Your greeting is ready as text. ElevenLabs voice playback is unavailable.';
+                    dispatchAssistantAudioLevel(0);
+                    dispatchAssistantState('idle');
+                }
+            } else {
+                voiceStatus.textContent = data.speech_error ||
+                    'Your greeting is ready as text. ElevenLabs voice is unavailable.';
+                dispatchAssistantAudioLevel(0);
+                dispatchAssistantState('idle');
+            }
+        } catch (error) {
+            if (requestId === speechRequestSequence) {
+                voiceStatus.textContent =
+                    error.message || 'Amination could not prepare a greeting.';
+                dispatchAssistantAudioLevel(0);
+                dispatchAssistantState('idle');
+            }
+        }
+    }
+
+    function correctAssistantNameInGreeting(text) {
+        return text.replace(
+            /^(\s*(?:hey|hi|hello)\s*,?\s+)(?:ammunition|animation)\b/i,
+            '$1Amination'
+        );
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+    let finalTranscript = '';
+    let recognitionError = '';
+    let pendingVoiceConfirmationId = null;
+    let voiceSubmissionInProgress = false;
+
+    function confirmationDecision(text) {
+        if (typeof text !== 'string') return null;
+        const normalized = text.toLocaleLowerCase()
+            .replace(/’/g, "'")
+            .trim()
+            .replace(/[.!?]+$/g, '')
+            .trim()
+            .split(/\s+/)
+            .join(' ');
+
+        const approvals = new Set([
+            'yes', 'yes send it', 'yes approve', 'approve',
+            'i approve', 'i confirm', 'confirm', 'go ahead', 'do it'
+        ]);
+        const rejections = new Set([
+            'no', 'no cancel', 'cancel', 'reject', 'i reject',
+            "don't send it", 'do not send it',
+            "don't do it", 'do not do it'
+        ]);
+
+        if (approvals.has(normalized)) return 'approve';
+        if (rejections.has(normalized)) return 'reject';
+        return null;
+    }
+
+    function setMicrophoneState(listening) {
+        microphoneButton.setAttribute('aria-pressed', String(listening));
+        microphoneButton.textContent = listening ? '■ Stop' : '🎙 Speak';
+        microphoneButton.setAttribute(
+            'aria-label', listening ? 'Stop voice input' : 'Start voice input'
+        );
+        microphoneButton.classList.toggle('is-listening', listening);
+    }
+
+    if (!SpeechRecognition) {
+        microphoneButton.disabled = true;
+        microphoneButton.title = 'Speech recognition is not supported by this browser.';
+        voiceStatus.textContent =
+            'Voice input is not supported by this browser. You can still type messages.';
+    } else {
+        microphoneButton.addEventListener('click', () => {
+            if (recognition) {
+                recognition.stop();
+                return;
+            }
+
+            stopAssistantSpeech();
+            prepareSpeechAudioContext();
+            finalTranscript = '';
+            recognitionError = '';
+            messageInput.value = '';
+            recognition = new SpeechRecognition();
+            recognition.lang = 'en-ZA';
+            recognition.continuous = false;
+            recognition.interimResults = true;
+            recognition.maxAlternatives = 1;
+
+            recognition.onstart = () => {
+                setMicrophoneState(true);
+                voiceStatus.textContent =
+                    'Listening… Speak clearly. Tap Stop when you are finished.';
+                dispatchAssistantState('listening');
+            };
+
+            recognition.onresult = event => {
+                let interimTranscript = '';
+                for (let index = event.resultIndex; index < event.results.length; index += 1) {
+                    const result = event.results[index];
+                    if (result.isFinal) {
+                        finalTranscript += result[0].transcript;
+                    } else {
+                        interimTranscript += result[0].transcript;
+                    }
+                }
+
+                const transcript = correctAssistantNameInGreeting(`${finalTranscript} ${interimTranscript}`.trim());
+                messageInput.value = transcript;
+
+                if (interimTranscript) {
+                    voiceStatus.textContent = `Hearing: ${transcript}`;
+                } else if (finalTranscript.trim()) {
+                    voiceStatus.textContent =
+                        'Words captured. Review or edit them, then tap Send.';
+                }
+            };
+
+            recognition.onerror = event => {
+                recognitionError = event.error || 'unknown';
+                const messages = {
+                    'not-allowed':
+                        'Microphone permission was denied. Allow microphone access in browser settings, or type your message.',
+                    'service-not-allowed':
+                        'The browser speech service is unavailable or not permitted. You can type your message.',
+                    'no-speech':
+                        'No speech was detected. Try again or type your message.',
+                    'audio-capture':
+                        'The browser could not access a microphone. Check your microphone and permissions.',
+                    'network':
+                        'The browser speech service could not connect. Check your connection or type your message.',
+                    'language-not-supported':
+                        'This browser speech service does not support the selected language.',
+                    'aborted': 'Voice input stopped.'
+                };
+                voiceStatus.textContent = messages[recognitionError] ||
+                    'Voice input could not start. You can still type your message.';
+            };
+
+            recognition.onend = () => {
+                setMicrophoneState(false);
+                recognition = null;
+                dispatchAssistantState('idle');
+
+                if (!recognitionError && finalTranscript.trim()) {
+                    messageInput.value = correctAssistantNameInGreeting(finalTranscript.trim());
+                    voiceStatus.textContent = 'Sending your spoken message…';
+                    if (!voiceSubmissionInProgress) {
+                        voiceSubmissionInProgress = true;
+                        assistantForm.requestSubmit();
+                    }
+                } else if (!recognitionError) {
+                    voiceStatus.textContent =
+                        'Voice input ended. You can try again or type your message.';
+                }
+                messageInput.focus();
+            };
+
+            try {
+                recognition.start();
+            } catch (error) {
+                recognition = null;
+                setMicrophoneState(false);
+                voiceStatus.textContent =
+                    'The microphone could not start. Check browser permission and try again.';
+            }
+        });
+    }
+
+    async function submitConfirmation(confirmationId, button) {
+        if (typeof confirmationId !== 'string' || !confirmationId.trim()) {
+            return;
+        }
+
+        const err = document.getElementById('assistant-error');
+        err.textContent = '';
+
+        const requestId = ++speechRequestSequence;
+        stopAssistantSpeech();
+        button.disabled = true;
+        button.textContent = 'Submitting approval...';
+        dispatchAssistantState('processing');
+        addMessage('user', 'Yes, approve this action.');
+
+        try {
+            const data = await api('/api/assistant/message', {
+                method: 'POST',
+                body: JSON.stringify({
+                    message: 'yes',
+                    confirmation_id: confirmationId
+                })
+            });
+
+            if (requestId !== speechRequestSequence) return;
+            if (pendingVoiceConfirmationId === confirmationId) {
+                pendingVoiceConfirmationId = null;
+            }
+
+            addMessage('assistant', data.message);
+            addConfirmationControls(data.confirmation_ids);
+
+            button.textContent = 'Approval submitted';
+            button.disabled = true;
+            dispatchAssistantAudioLevel(0);
+            dispatchAssistantState('idle');
+        } catch (error) {
+            if (requestId === speechRequestSequence) {
+                err.textContent = error.message;
+                button.disabled = false;
+                button.textContent = 'Approve this action';
+                dispatchAssistantAudioLevel(0);
+                dispatchAssistantState('idle');
+            }
+        }
+    }
+
+    function addConfirmationControls(confirmationIds) {
+        if (!Array.isArray(confirmationIds)) return;
+
+        const message = document.querySelector('#messages .message.assistant:last-child');
+        if (!message) return;
+
+        for (const confirmationId of confirmationIds) {
+            if (typeof confirmationId !== 'string' ||
+                !confirmationId.trim() ||
+                confirmationId.length > 256) {
+                continue;
+            }
+
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'confirmation-approve';
+            button.textContent = 'Approve this action';
+            button.addEventListener('click', () => {
+                submitConfirmation(confirmationId, button);
+            });
+            message.appendChild(document.createElement('br'));
+            message.appendChild(button);
+        }
+    }
 
     document.getElementById('assistant-form').onsubmit=async e=>{
         e.preventDefault();
@@ -318,6 +606,11 @@ function wireDashboard(){
         const f=new FormData(e.target);
         const text=f.get('message');
         const err=document.getElementById('assistant-error');
+        const decision = confirmationDecision(text);
+        const confirmationId = decision ? pendingVoiceConfirmationId : null;
+        if (pendingVoiceConfirmationId && !decision) {
+            pendingVoiceConfirmationId = null;
+        }
 
         if(typeof text !== 'string' || !text.trim()){
             return;
@@ -335,38 +628,49 @@ function wireDashboard(){
         dispatchAssistantState('processing');
         addMessage('user',text);
         e.target.reset();
+        voiceSubmissionInProgress = false;
 
         try{
+            const payload = {message: text};
+            if (confirmationId) {
+                payload.confirmation_id = confirmationId;
+            }
             const data=await api('/api/assistant/message',{
                 method:'POST',
-                body:JSON.stringify({message:text})
+                body:JSON.stringify(payload)
             });
+
+            if (confirmationId && pendingVoiceConfirmationId === confirmationId) {
+                pendingVoiceConfirmationId = null;
+            }
 
             if(requestId !== speechRequestSequence){
                 return;
             }
 
             addMessage('assistant',data.message);
+            addConfirmationControls(data.confirmation_ids);
+            if (Array.isArray(data.confirmation_ids) &&
+                data.confirmation_ids.length === 1 &&
+                typeof data.confirmation_ids[0] === 'string' &&
+                data.confirmation_ids[0].trim()) {
+                pendingVoiceConfirmationId = data.confirmation_ids[0];
+                voiceStatus.textContent =
+                    'Approval pending. Say “yes” to approve or “no” to cancel.';
+            }
 
-            if(data.speech_available === true){
-                try{
-                    await playAssistantSpeech(
-                        data,
-                        audioContext,
-                        requestId
-                    );
-                }catch(speechError){
-                    if(requestId === speechRequestSequence){
-                        err.textContent =
-                            'Your text response is ready, but voice playback failed.';
-                        stopAssistantSpeech();
-                    }
+            if (data.speech_available === true) {
+                try {
+                    await playAssistantSpeech(data, audioContext, requestId);
+                } catch (speechError) {
+                    err.textContent =
+                        'Your reply is ready as text. ElevenLabs voice playback is unavailable.';
+                    dispatchAssistantAudioLevel(0);
+                    dispatchAssistantState('idle');
                 }
-            }else{
-                if(data.speech_error){
-                    err.textContent=data.speech_error;
-                }
-
+            } else {
+                err.textContent = data.speech_error ||
+                    'Your reply is ready as text. ElevenLabs voice is unavailable.';
                 dispatchAssistantAudioLevel(0);
                 dispatchAssistantState('idle');
             }
@@ -407,6 +711,7 @@ function wireDashboard(){
             if (form) form.requestSubmit();
         });
     });
+    requestDashboardGreeting();
 }
 
 function founderValue(value){

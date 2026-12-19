@@ -1,7 +1,36 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import ClassVar
 import math
+
+
+@dataclass(frozen=True)
+class VocalizationEvent:
+    """An AI-proposed non-verbal vocal event at a position in the response."""
+
+    kind: str
+    position: int
+    intensity: str = "moderate"
+
+    SUPPORTED_KINDS: ClassVar[frozenset[str]] = frozenset({
+        "laugh", "chuckle", "sigh", "breath", "gasp", "clear_throat", "snort", "wheeze", "inhale", "laugh_start", "laugh_harder"
+    })
+    SUPPORTED_INTENSITIES: ClassVar[frozenset[str]] = frozenset({
+        "mild", "moderate", "strong",
+    })
+
+    def __post_init__(self) -> None:
+        if self.kind not in self.SUPPORTED_KINDS:
+            raise ValueError(f"Unsupported vocalization: {self.kind!r}.")
+        if (
+            isinstance(self.position, bool)
+            or not isinstance(self.position, int)
+            or self.position < 0
+        ):
+            raise ValueError("Vocalization position must be a non-negative integer.")
+        if self.intensity not in self.SUPPORTED_INTENSITIES:
+            raise ValueError(f"Unsupported vocalization intensity: {self.intensity!r}.")
 
 
 @dataclass(frozen=True)

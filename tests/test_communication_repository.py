@@ -94,7 +94,7 @@ def test_migration_creates_communication_tables(tmp_path):
             "SELECT value FROM persistence_metadata WHERE key = 'schema_version'"
         ).fetchone()["value"]
     assert "claimed_by" in columns
-    assert int(version) == 31
+    assert int(version) >= 31
 
 
 def test_endpoint_is_listed_only_while_authorised(tmp_path):

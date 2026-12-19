@@ -64,6 +64,13 @@ class SemanticPaymentVerifier(PaymentVerifier):
                 "fact extractor must return PaymentFacts."
             )
 
+        expected_payment_id = request.expected_provider_payment_id
+        if (
+            expected_payment_id is not None
+            and facts.provider_payment_id != expected_payment_id
+        ):
+            return self._reject("provider payment reference mismatch")
+
         if facts.business_id != request.business_id:
             return self._reject(
                 "business identity mismatch"

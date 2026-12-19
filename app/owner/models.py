@@ -34,6 +34,7 @@ class OwnerLifestylePreferences:
     briefing_time: str = "07:00"
     initiative_level: str = "balanced"
     personality: str = "natural"
+    preferred_form_of_address: str = ""
     preferred_channels: tuple[str, ...] = field(default_factory=lambda: ("whatsapp",))
     critical_alerts_during_quiet: bool = True
     created_at: str | None = None
@@ -52,6 +53,13 @@ class OwnerLifestylePreferences:
             validate_time(getattr(self, name), name)
         if self.initiative_level not in {"balanced", "high", "owner_led"}:
             raise ValueError("Invalid initiative level.")
+        if (
+            not isinstance(self.preferred_form_of_address, str)
+            or len(self.preferred_form_of_address) > 40
+            or self.preferred_form_of_address != self.preferred_form_of_address.strip()
+            or any(ord(char) < 32 for char in self.preferred_form_of_address)
+        ):
+            raise ValueError("Form of address must be plain text of at most 40 characters.")
         if self.personality != "natural":
             raise ValueError("Unsupported personality.")
         if not isinstance(self.preferred_channels, tuple) or not self.preferred_channels:

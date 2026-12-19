@@ -2,7 +2,8 @@ import pytest
 
 from app.assistant.response import AssistantResponse
 from app.models.voice import VoiceConfiguration
-from app.voice.request import SpeechRequest
+from app.voice.request import SpeechRequest, VocalizationEvent
+from app.assistant.speech_direction import SpeechDirection
 from app.voice.service import VoiceService
 
 
@@ -91,4 +92,55 @@ def test_voice_service_rejects_unknown_voice():
         service.create_speech_request(
             response,
             VoiceConfiguration(voice="robot"),
+        )
+
+
+
+def test_voice_service_forwards_speech_direction_and_vocalizations():
+    response = AssistantResponse(
+        business_id="business-001",
+        assistant_name="OwnerChosenName",
+        message="That is wonderful! I am glad you are here.",
+        speech_direction=SpeechDirection(
+            emotion="excited",
+            delivery="soft",
+            pitch=1.5,
+        ),
+        vocalizations=(
+            VocalizationEvent("chuckle", 0, "mild"),
+            VocalizationEvent("sigh", 20),
+        ),
+    )
+
+    request = VoiceService().create_speech_request(
+        response,
+        make_configuration(),
+    )
+
+    assert request.emotion == "excited"
+    assert request.delivery == "soft"
+    assert request.pitch == 1.5
+    assert request.vocalizations == response.vocalizations
+
+
+def test_assistant_response_rejects_vocalization_beyond_message():
+    with pytest.raises(ValueError, match="message length"):
+        AssistantResponse(
+            business_id="business-001",
+            assistant_name="OwnerChosenName",
+            message="Hello.",
+            vocalizations=(VocalizationEvent("laugh", 100),),
+        )
+
+
+def test_assistant_response_rejects_unordered_vocalizations():
+    with pytest.raises(ValueError, match="ordered"):
+        AssistantResponse(
+            business_id="business-001",
+            assistant_name="OwnerChosenName",
+            message="Hello there. Goodbye.",
+            vocalizations=(
+                VocalizationEvent("laugh", 10),
+                VocalizationEvent("sigh", 2),
+            ),
         )

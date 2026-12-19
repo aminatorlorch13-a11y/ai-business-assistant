@@ -227,3 +227,40 @@ def test_neutral_flash_request_keeps_original_text():
     )
 
     assert engine._prepare_expressive_text(request) == "Hello, how are you?"
+
+def test_unsupported_expressive_features_retry_as_real_neutral_speech(monkeypatch):
+    captured = {}
+
+    config = ElevenLabsConfig(
+        api_key="test-key",
+        male_voice_id="male-id",
+        female_voice_id="female-id",
+        model_id="eleven_flash_v2_5",
+    )
+    engine = ElevenLabsSpeechEngine(config)
+
+    def fake_urlopen(request, timeout):
+        captured["payload"] = json.loads(request.data)
+        captured["timeout"] = timeout
+        return FakeResponse(b"neutral-fallback-audio")
+
+    monkeypatch.setattr(
+        "app.voice.elevenlabs_engine.urlopen",
+        fake_urlopen,
+    )
+
+    audio = engine.synthesize(
+        SpeechRequest(
+            text="That is genuinely funny.",
+            voice="female",
+            emotion="amused",
+        )
+    )
+
+    assert audio == b"neutral-fallback-audio"
+    assert captured["payload"] == {
+        "text": "That is genuinely funny.",
+        "model_id": "eleven_flash_v2_5",
+        "voice_settings": {"speed": 1.0},
+    }
+    assert captured["timeout"] == 30.0

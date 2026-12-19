@@ -57,13 +57,16 @@
             </div>
             <div id="messages" class="messages ls-messages" aria-live="polite">
                 <div class="message assistant">
-                    Hello. I'm your business assistant. How can I help you today?
+                    {{ initial_greeting }}
                 </div>
             </div>
             <form id="assistant-form" class="ls-chat-form">
-                <input name="message" placeholder="Ask me something or tell me what you need…" autocomplete="off" required aria-label="Message your assistant">
+                <button id="assistant-mic" class="ls-mic-button" type="button"
+                        aria-label="Start voice input" aria-pressed="false">🎙 Speak</button>
+                <input name="message" placeholder="Speak or type your message…" autocomplete="off" required aria-label="Message your assistant">
                 <button type="submit">Send</button>
             </form>
+            <p id="assistant-voice-status" class="ls-voice-status" role="status" aria-live="polite">You can speak or type. Voice recognition may be processed by your browser's speech service.</p>
             <p id="assistant-error" class="error" role="alert"></p>
         </article>
 

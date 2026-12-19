@@ -25,6 +25,7 @@ class ResearchResultValidator:
             )
 
         self._validate_sources(result)
+        self._validate_finding_attribution(result)
 
         return result
 
@@ -53,3 +54,19 @@ class ResearchResultValidator:
                 )
 
             seen_urls.add(normalized_url)
+
+    @staticmethod
+    def _validate_finding_attribution(result: ResearchResult) -> None:
+        source_urls = {
+            source.url.rstrip("/")
+            for source in result.sources
+        }
+
+        for finding in result.findings:
+            if finding.source_url is None:
+                continue
+
+            if finding.source_url.rstrip("/") not in source_urls:
+                raise ValueError(
+                    "finding source_url must match a source in the same result."
+                )

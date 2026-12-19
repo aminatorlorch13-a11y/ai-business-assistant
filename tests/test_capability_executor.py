@@ -54,7 +54,7 @@ def make_role_policy() -> CapabilityRoleOperationPolicy:
         allowed_operations_by_role={
             UserRole.OWNER: {
                 Capability.CONVERSATION: frozenset({"respond"}),
-                Capability.RESEARCH: frozenset({"respond"}),
+                Capability.RESEARCH: frozenset({"respond", "search"}),
             },
         }
     )
@@ -109,14 +109,14 @@ def make_router(
             verification="test verification",
         )
 
-    return CapabilityRouter(
-        {
-            capability: {
-                "respond": handler,
-            }
-            for capability in Capability
-        }
-    )
+    routes = {}
+    for capability in Capability:
+        operations = {"respond": handler}
+        if capability is Capability.RESEARCH:
+            operations["search"] = handler
+        routes[capability] = operations
+
+    return CapabilityRouter(routes)
 
 
 def make_executor(
@@ -160,6 +160,61 @@ def test_executor_authorizes_before_routing():
     assert result.capability is Capability.CONVERSATION
     assert result.operation == "respond"
     assert result.business_id == BUSINESS_ID
+    assert calls == [request]
+
+
+def test_research_search_requires_explicit_entitlement():
+    calls = []
+    executor = make_executor(
+        calls=calls,
+        allowed_capabilities=frozenset({Capability.CONVERSATION}),
+    )
+
+    with pytest.raises(PermissionError, match="not permitted"):
+        executor.execute(
+            make_request(Capability.RESEARCH, operation="search"),
+            tenant=make_tenant(),
+        )
+
+    assert calls == []
+
+
+def test_research_search_is_denied_to_unauthorized_role():
+    calls = []
+    executor = make_executor(
+        calls=calls,
+        allowed_capabilities=frozenset({Capability.RESEARCH}),
+    )
+
+    with pytest.raises(PermissionError):
+        executor.execute(
+            make_request(Capability.RESEARCH, operation="search"),
+            tenant=make_tenant(role=UserRole.MEMBER),
+        )
+
+    assert calls == []
+
+
+def test_research_search_executes_for_authorized_owner():
+    calls = []
+    executor = make_executor(
+        calls=calls,
+        allowed_capabilities=frozenset({Capability.RESEARCH}),
+    )
+    request = make_request(
+        Capability.RESEARCH,
+        operation="search",
+        arguments={
+            "query": "latest market developments",
+            "category": "general",
+        },
+    )
+
+    result = executor.execute(request, tenant=make_tenant())
+
+    assert result.success is True
+    assert result.capability is Capability.RESEARCH
+    assert result.operation == "search"
     assert calls == [request]
 
 
@@ -433,4 +488,37 @@ def test_executor_checks_integration_safety_before_routing():
             tenant=make_tenant(),
         )
 
+    assert calls == []
+
+
+def test_execute_with_assessment_returns_evidence_based_result():
+    executor = make_executor()
+    outcome = executor.execute_with_assessment(
+        make_request(),
+        tenant=make_tenant(),
+    )
+
+    assert isinstance(outcome.result, CapabilityExecutionResult)
+    assert outcome.result.success is True
+    assert outcome.error is None
+    assert outcome.assessment.execution_status.value == "completed_unverified"
+    assert outcome.assessment.execution_receipt is None
+    assert outcome.assessment.knowledge.outcome.value == "insufficient_evidence"
+
+
+def test_execute_with_assessment_reports_denial_without_routing():
+    calls = []
+    executor = make_executor(
+        calls=calls,
+        allowed_capabilities=frozenset(),
+    )
+
+    outcome = executor.execute_with_assessment(
+        make_request(),
+        tenant=make_tenant(),
+    )
+
+    assert outcome.result is None
+    assert outcome.error is not None
+    assert outcome.assessment.execution_status.value == "blocked"
     assert calls == []

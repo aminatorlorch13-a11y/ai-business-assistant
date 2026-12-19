@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from typing import Callable, Iterator
 
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 47
 class SQLiteDatabase:
     """Durable SQLite infrastructure with explicit tracked migrations."""
 
@@ -2434,7 +2434,726 @@ def _migrate_v32_to_v33(conn: sqlite3.Connection) -> None:
     """)
 
 
+def _migrate_v33_to_v34(conn: sqlite3.Connection) -> None:
+    """Create durable provider-event identity records."""
+    conn.execute("""
+        CREATE TABLE payment_provider_events (
+            provider TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_sha256 TEXT NOT NULL
+                CHECK (length(payload_sha256) = 64),
+            received_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'received'
+                CHECK (status IN ('received', 'processed', 'rejected')),
+            processed_at TEXT,
+            failure_reason TEXT,
+            PRIMARY KEY (provider, event_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE INDEX idx_payment_provider_events_status
+        ON payment_provider_events (status, received_at)
+    """)
+
+
+def _migrate_v34_to_v35(conn: sqlite3.Connection) -> None:
+    """Add recoverable processing leases to provider events."""
+    conn.execute("""
+        ALTER TABLE payment_provider_events
+        ADD COLUMN lease_token_hash TEXT
+    """)
+    conn.execute("""
+        ALTER TABLE payment_provider_events
+        ADD COLUMN lease_expires_at TEXT
+    """)
+    conn.execute("""
+        ALTER TABLE payment_provider_events
+        ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0
+            CHECK (attempt_count >= 0)
+    """)
+    conn.execute("""
+        CREATE INDEX idx_payment_provider_events_lease
+        ON payment_provider_events (status, lease_expires_at)
+    """)
+
+
+def _migrate_v35_to_v36(conn: sqlite3.Connection) -> None:
+    """Persist the owner's explicitly chosen form of address."""
+    columns = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(owner_lifestyle_preferences)")
+    }
+    if "preferred_form_of_address" not in columns:
+        conn.execute("""
+            ALTER TABLE owner_lifestyle_preferences
+            ADD COLUMN preferred_form_of_address TEXT NOT NULL DEFAULT ''
+        """)
+
+
+def _migrate_v36_to_v37(conn: sqlite3.Connection) -> None:
+    """Create isolated per-user, per-business assistant greeting history."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS assistant_greeting_history (
+            greeting_id TEXT PRIMARY KEY,
+            business_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            greeting TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(business_id) REFERENCES businesses(business_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY(user_id) REFERENCES users(user_id)
+                ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_assistant_greeting_history_owner
+        ON assistant_greeting_history
+            (business_id, user_id, created_at DESC)
+    """)
+
+
+
+def _migrate_v37_to_v38(conn: sqlite3.Connection) -> None:
+    """Persist session-bound, expiring conversational consent proposals."""
+    conn.execute("""
+        CREATE TABLE conversation_consent_proposals (
+            proposal_id TEXT PRIMARY KEY,
+            session_id_hash TEXT NOT NULL,
+            business_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN (
+                    'pending', 'approved', 'denied', 'expired', 'cancelled'
+                )),
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            resolved_at TEXT,
+            FOREIGN KEY(session_id_hash) REFERENCES sessions(session_id_hash)
+                ON DELETE CASCADE,
+            FOREIGN KEY(business_id) REFERENCES businesses(business_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY(user_id) REFERENCES users(user_id)
+                ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX idx_conversation_consent_pending
+        ON conversation_consent_proposals
+            (session_id_hash, business_id, user_id, scope, status, expires_at)
+    """)
+    conn.execute("""
+        CREATE INDEX idx_conversation_consent_expiry
+        ON conversation_consent_proposals (status, expires_at)
+    """)
+
+
+
+
+def _migrate_v38_to_v39(conn: sqlite3.Connection) -> None:
+    """Create the durable, owner-controlled platform permission ledger."""
+    conn.execute("""
+        CREATE TABLE conversation_permissions (
+            permission_id TEXT PRIMARY KEY,
+            business_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            grant_channel TEXT NOT NULL,
+            grant_session_id_hash TEXT NOT NULL,
+            consent_proposal_id TEXT NOT NULL UNIQUE,
+            granted_at TEXT NOT NULL,
+            revoked_at TEXT,
+            revoked_by_user_id TEXT,
+            revoke_channel TEXT,
+            FOREIGN KEY(business_id) REFERENCES businesses(business_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY(user_id) REFERENCES users(user_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY(grant_session_id_hash)
+                REFERENCES sessions(session_id_hash) ON DELETE RESTRICT,
+            FOREIGN KEY(consent_proposal_id)
+                REFERENCES conversation_consent_proposals(proposal_id)
+                ON DELETE RESTRICT
+        )
+    """)
+    conn.execute("""
+        CREATE UNIQUE INDEX idx_conversation_permissions_active
+        ON conversation_permissions
+            (business_id, user_id, provider, scope)
+        WHERE revoked_at IS NULL
+    """)
+    conn.execute("""
+        CREATE INDEX idx_conversation_permissions_owner
+        ON conversation_permissions
+            (business_id, user_id, revoked_at, provider, scope)
+    """)
+
+
+def _migrate_v39_to_v40(conn: sqlite3.Connection) -> None:
+    """Add one shared Amination calling number with tenant-bound call records."""
+
+    conn.execute("""
+        CREATE TABLE amination_shared_telephony_numbers (
+            number_key INTEGER PRIMARY KEY CHECK (number_key = 1),
+            provider TEXT NOT NULL,
+            provider_number_id TEXT NOT NULL,
+            phone_number_e164 TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL CHECK (
+                status IN ('provisioning', 'active', 'suspended', 'released')
+            ),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (provider, provider_number_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE telephony_call_sessions (
+            call_session_id TEXT PRIMARY KEY,
+            shared_number_key INTEGER NOT NULL CHECK (shared_number_key = 1),
+            business_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            attention_event_id TEXT,
+            provider TEXT NOT NULL,
+            provider_call_id TEXT,
+            direction TEXT NOT NULL CHECK (direction IN ('inbound', 'outbound')),
+            purpose TEXT NOT NULL CHECK (
+                purpose IN ('attention_escalation', 'owner_callback', 'owner_initiated')
+            ),
+            idempotency_key TEXT NOT NULL,
+            attempt_number INTEGER NOT NULL CHECK (attempt_number BETWEEN 1 AND 3),
+            source_number_e164 TEXT NOT NULL,
+            destination_number_e164 TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (
+                status IN (
+                    'created', 'initiated', 'ringing', 'answered',
+                    'completed', 'failed', 'cancelled', 'unknown'
+                )
+            ),
+            provider_status TEXT,
+            started_at TEXT,
+            answered_at TEXT,
+            ended_at TEXT,
+            acknowledged_at TEXT,
+            acknowledgement_method TEXT,
+            failure_reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (shared_number_key)
+                REFERENCES amination_shared_telephony_numbers(number_key)
+                ON DELETE RESTRICT,
+            FOREIGN KEY (business_id)
+                REFERENCES businesses(business_id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id)
+                REFERENCES users(user_id) ON DELETE CASCADE,
+            FOREIGN KEY (attention_event_id)
+                REFERENCES attention_events(event_id) ON DELETE RESTRICT,
+            UNIQUE (business_id, idempotency_key),
+            UNIQUE (provider, provider_call_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE INDEX idx_telephony_calls_owner_status
+        ON telephony_call_sessions
+            (business_id, user_id, status, created_at DESC)
+    """)
+
+    conn.execute("""
+        CREATE INDEX idx_telephony_calls_attention_event
+        ON telephony_call_sessions
+            (business_id, attention_event_id, attempt_number)
+    """)
+
+    conn.execute("""
+        CREATE TABLE telephony_webhook_receipts (
+            receipt_id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            provider_event_id TEXT NOT NULL,
+            call_session_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_sha256 TEXT NOT NULL,
+            processing_status TEXT NOT NULL CHECK (
+                processing_status IN ('received', 'processed', 'rejected')
+            ),
+            received_at TEXT NOT NULL,
+            processed_at TEXT,
+            FOREIGN KEY (call_session_id)
+                REFERENCES telephony_call_sessions(call_session_id)
+                ON DELETE CASCADE,
+            UNIQUE (provider, provider_event_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE INDEX idx_telephony_webhook_pending
+        ON telephony_webhook_receipts (processing_status, received_at)
+    """)
+
+    conn.execute("""
+        CREATE TRIGGER telephony_call_event_tenant_insert
+        BEFORE INSERT ON telephony_call_sessions
+        WHEN NEW.attention_event_id IS NOT NULL
+         AND NOT EXISTS (
+            SELECT 1 FROM attention_events
+            WHERE event_id = NEW.attention_event_id
+              AND business_id = NEW.business_id
+              AND user_id = NEW.user_id
+         )
+        BEGIN
+            SELECT RAISE(ABORT, 'attention event tenant mismatch');
+        END
+    """)
+
+    conn.execute("""
+        CREATE TRIGGER telephony_call_event_tenant_update
+        BEFORE UPDATE OF attention_event_id, business_id, user_id
+        ON telephony_call_sessions
+        WHEN NEW.attention_event_id IS NOT NULL
+         AND NOT EXISTS (
+            SELECT 1 FROM attention_events
+            WHERE event_id = NEW.attention_event_id
+              AND business_id = NEW.business_id
+              AND user_id = NEW.user_id
+         )
+        BEGIN
+            SELECT RAISE(ABORT, 'attention event tenant mismatch');
+        END
+    """)
+
+
+
+
+def _migrate_v40_to_v41(conn: sqlite3.Connection) -> None:
+    """Persist ordered, tenant-scoped telephone conversation turns."""
+    conn.execute("""
+        CREATE TABLE telephony_conversation_turns (
+            turn_id TEXT PRIMARY KEY,
+            call_session_id TEXT NOT NULL,
+            business_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            sequence_no INTEGER NOT NULL CHECK (sequence_no > 0),
+            speaker TEXT NOT NULL CHECK (speaker IN ('owner', 'assistant')),
+            content TEXT NOT NULL CHECK (length(content) BETWEEN 1 AND 12000),
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (call_session_id)
+                REFERENCES telephony_call_sessions(call_session_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (business_id)
+                REFERENCES businesses(business_id) ON DELETE CASCADE,
+            FOREIGN KEY (user_id)
+                REFERENCES users(user_id) ON DELETE CASCADE,
+            UNIQUE (call_session_id, sequence_no)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX idx_telephone_turns_tenant_call
+        ON telephony_conversation_turns
+            (business_id, user_id, call_session_id, sequence_no)
+    """)
+    conn.execute("""
+        CREATE TRIGGER telephone_turn_tenant_insert
+        BEFORE INSERT ON telephony_conversation_turns
+        WHEN NOT EXISTS (
+            SELECT 1 FROM telephony_call_sessions
+            WHERE call_session_id = NEW.call_session_id
+              AND business_id = NEW.business_id
+              AND user_id = NEW.user_id
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'telephone turn tenant mismatch');
+        END
+    """)
+
+
+
+def _migrate_v42_to_v43(conn: sqlite3.Connection) -> None:
+    """Add durable dispatch leases for outbound telephone calls."""
+    columns = {row[1] for row in conn.execute(
+        "PRAGMA table_info(telephony_call_sessions)"
+    )}
+    additions = {
+        "dispatch_due_at": "TEXT",
+        "dispatch_claim_token": "TEXT",
+        "dispatch_worker_id": "TEXT",
+        "dispatch_claimed_at": "TEXT",
+        "dispatch_lease_until": "TEXT",
+        "dispatch_started_at": "TEXT",
+    }
+    for name, kind in additions.items():
+        if name not in columns:
+            conn.execute(
+                f"ALTER TABLE telephony_call_sessions ADD COLUMN {name} {kind}"
+            )
+    conn.execute(
+        "UPDATE telephony_call_sessions SET dispatch_due_at = created_at "
+        "WHERE dispatch_due_at IS NULL"
+    )
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_telephony_call_dispatch_due
+        ON telephony_call_sessions(direction, status, dispatch_due_at, created_at)
+    """)
+
+
+def _migrate_v41_to_v42(conn: sqlite3.Connection) -> None:
+    """Make inbound owner speech turns idempotent per provider event."""
+    conn.execute(
+        "ALTER TABLE telephony_conversation_turns "
+        "ADD COLUMN inbound_event_id TEXT"
+    )
+    conn.execute("""
+        CREATE UNIQUE INDEX uq_telephone_inbound_event
+        ON telephony_conversation_turns
+            (call_session_id, inbound_event_id)
+        WHERE inbound_event_id IS NOT NULL
+    """)
+
+
+
+def _migrate_v43_to_v44(conn: sqlite3.Connection) -> None:
+    """Create tenant-scoped append-only INVENTIO evidence storage."""
+    conn.execute("""
+        CREATE TABLE inventio_evidence (
+            evidence_id TEXT NOT NULL,
+            business_id TEXT NOT NULL,
+            investigation_id TEXT NOT NULL,
+            evidence_type TEXT NOT NULL,
+            source TEXT NOT NULL,
+            description TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL
+                CHECK(length(content_sha256) = 64),
+            verification_level TEXT NOT NULL,
+            independently_verified INTEGER NOT NULL
+                CHECK(independently_verified IN (0, 1)),
+            metadata_json TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (business_id, investigation_id, evidence_id),
+            FOREIGN KEY (business_id)
+                REFERENCES businesses(business_id)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX idx_inventio_evidence_investigation
+        ON inventio_evidence(
+            business_id, investigation_id, recorded_at DESC
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX idx_inventio_evidence_digest
+        ON inventio_evidence(business_id, content_sha256)
+    """)
+    conn.execute("""
+        CREATE TRIGGER inventio_evidence_no_update
+        BEFORE UPDATE ON inventio_evidence
+        BEGIN
+            SELECT RAISE(ABORT, 'INVENTIO evidence is append-only');
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER inventio_evidence_no_delete
+        BEFORE DELETE ON inventio_evidence
+        BEGIN
+            SELECT RAISE(ABORT, 'INVENTIO evidence is append-only');
+        END
+    """)
+
+def _migrate_v44_to_v45(conn: sqlite3.Connection) -> None:
+    """Add immutable versions to tenant-scoped INVENTIO evidence."""
+    conn.execute("""
+        CREATE TABLE inventio_evidence_v45 (
+            evidence_id TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK(version >= 1),
+            business_id TEXT NOT NULL,
+            investigation_id TEXT NOT NULL,
+            evidence_type TEXT NOT NULL,
+            source TEXT NOT NULL,
+            description TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL CHECK(length(content_sha256) = 64),
+            verification_level TEXT NOT NULL,
+            independently_verified INTEGER NOT NULL
+                CHECK(independently_verified IN (0, 1)),
+            metadata_json TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (business_id, investigation_id, evidence_id, version),
+            FOREIGN KEY (business_id) REFERENCES businesses(business_id)
+        )
+    """)
+    conn.execute("""
+        INSERT INTO inventio_evidence_v45 (
+            evidence_id, version, business_id, investigation_id,
+            evidence_type, source, description, content_sha256,
+            verification_level, independently_verified, metadata_json,
+            recorded_at
+        )
+        SELECT
+            evidence_id, 1, business_id, investigation_id,
+            evidence_type, source, description, content_sha256,
+            verification_level, independently_verified, metadata_json,
+            recorded_at
+        FROM inventio_evidence
+    """)
+    conn.execute("DROP TRIGGER inventio_evidence_no_update")
+    conn.execute("DROP TRIGGER inventio_evidence_no_delete")
+    conn.execute("DROP INDEX idx_inventio_evidence_investigation")
+    conn.execute("DROP INDEX idx_inventio_evidence_digest")
+    conn.execute("DROP TABLE inventio_evidence")
+    conn.execute("ALTER TABLE inventio_evidence_v45 RENAME TO inventio_evidence")
+    conn.execute("""
+        CREATE INDEX idx_inventio_evidence_investigation
+        ON inventio_evidence(
+            business_id, investigation_id, recorded_at DESC, evidence_id, version
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX idx_inventio_evidence_digest
+        ON inventio_evidence(business_id, content_sha256)
+    """)
+    conn.execute("""
+        CREATE TRIGGER inventio_evidence_no_update
+        BEFORE UPDATE ON inventio_evidence
+        BEGIN
+            SELECT RAISE(ABORT, 'INVENTIO evidence is append-only');
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER inventio_evidence_no_delete
+        BEFORE DELETE ON inventio_evidence
+        BEGIN
+            SELECT RAISE(ABORT, 'INVENTIO evidence is append-only');
+        END
+    """)
+
+
+
+
+def _migrate_v45_to_v46(conn: sqlite3.Connection) -> None:
+    """Backfill a SHA-256 hash chain for versioned INVENTIO evidence."""
+    import json
+
+    from app.inventio.integrity import calculate_evidence_integrity_sha256
+
+    conn.execute(
+        "ALTER TABLE inventio_evidence ADD COLUMN previous_integrity_sha256 TEXT"
+    )
+    conn.execute(
+        "ALTER TABLE inventio_evidence ADD COLUMN integrity_sha256 TEXT NOT NULL DEFAULT ''"
+    )
+    conn.execute("DROP TRIGGER inventio_evidence_no_update")
+
+    rows = conn.execute("""
+        SELECT *
+        FROM inventio_evidence
+        ORDER BY business_id, investigation_id, evidence_id, version
+    """).fetchall()
+
+    previous_by_evidence = {}
+    for row in rows:
+        scope = (
+            row["business_id"],
+            row["investigation_id"],
+            row["evidence_id"],
+        )
+        previous_hash = previous_by_evidence.get(scope)
+        fields = {
+            "evidence_id": row["evidence_id"],
+            "version": row["version"],
+            "business_id": row["business_id"],
+            "investigation_id": row["investigation_id"],
+            "evidence_type": row["evidence_type"],
+            "source": row["source"],
+            "description": row["description"],
+            "content_sha256": row["content_sha256"],
+            "verification_level": row["verification_level"],
+            "independently_verified": bool(row["independently_verified"]),
+            "metadata": json.loads(row["metadata_json"]),
+            "recorded_at": row["recorded_at"],
+        }
+        integrity_hash = calculate_evidence_integrity_sha256(
+            fields, previous_hash
+        )
+        conn.execute("""
+            UPDATE inventio_evidence
+            SET previous_integrity_sha256 = ?, integrity_sha256 = ?
+            WHERE business_id = ? AND investigation_id = ?
+              AND evidence_id = ? AND version = ?
+        """, (
+            previous_hash,
+            integrity_hash,
+            row["business_id"],
+            row["investigation_id"],
+            row["evidence_id"],
+            row["version"],
+        ))
+        previous_by_evidence[scope] = integrity_hash
+
+    conn.execute("""
+        CREATE TRIGGER inventio_evidence_no_update
+        BEFORE UPDATE ON inventio_evidence
+        BEGIN
+            SELECT RAISE(ABORT, 'INVENTIO evidence is append-only');
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER inventio_evidence_validate_chain
+        BEFORE INSERT ON inventio_evidence
+        WHEN
+            length(NEW.integrity_sha256) != 64
+            OR NEW.integrity_sha256 GLOB '*[^0-9a-f]*'
+            OR NEW.version != COALESCE((
+                SELECT MAX(version) + 1
+                FROM inventio_evidence
+                WHERE business_id = NEW.business_id
+                  AND investigation_id = NEW.investigation_id
+                  AND evidence_id = NEW.evidence_id
+            ), 1)
+            OR (NEW.version = 1 AND NEW.previous_integrity_sha256 IS NOT NULL)
+            OR (
+                NEW.version > 1
+                AND NEW.previous_integrity_sha256 IS NOT (
+                    SELECT integrity_sha256
+                    FROM inventio_evidence
+                    WHERE business_id = NEW.business_id
+                      AND investigation_id = NEW.investigation_id
+                      AND evidence_id = NEW.evidence_id
+                      AND version = NEW.version - 1
+                )
+            )
+        BEGIN
+            SELECT RAISE(ABORT, 'Invalid INVENTIO evidence integrity chain');
+        END
+    """)
+    conn.execute("""
+        CREATE INDEX idx_inventio_evidence_integrity
+        ON inventio_evidence(business_id, integrity_sha256)
+    """)
+
+
+
+
+def _migrate_v46_to_v47(conn: sqlite3.Connection) -> None:
+    """Create persistent, tenant-scoped INVENTIO investigation lifecycle."""
+
+    conn.execute("""
+        CREATE TABLE inventio_investigations (
+            investigation_id TEXT NOT NULL,
+            business_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK(mode IN ('code', 'design', 'knowledge')),
+            state TEXT NOT NULL CHECK(state IN (
+                'intake', 'formalise', 'hypothesise', 'simulate',
+                'prototype', 'verify', 'real_world_gate', 'deliver',
+                'unresolved', 'cancelled', 'failed'
+            )),
+            verdict TEXT NOT NULL CHECK(verdict IN (
+                'in_progress', 'proven', 'unproven', 'refuted',
+                'needs_physical_testing', 'unresolved'
+            )),
+            problem_json TEXT NOT NULL,
+            budget_json TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (business_id, investigation_id),
+            FOREIGN KEY (business_id) REFERENCES businesses(business_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE INDEX idx_inventio_investigations_state
+        ON inventio_investigations(business_id, state, updated_at DESC)
+    """)
+
+    conn.execute("""
+        CREATE TABLE inventio_hypotheses (
+            hypothesis_id TEXT NOT NULL,
+            business_id TEXT NOT NULL,
+            investigation_id TEXT NOT NULL,
+            statement TEXT NOT NULL,
+            rationale TEXT NOT NULL,
+            estimated_cost_minor INTEGER NOT NULL CHECK(estimated_cost_minor >= 0),
+            risk_score REAL NOT NULL CHECK(risk_score BETWEEN 0 AND 1),
+            testability_score REAL NOT NULL CHECK(testability_score BETWEEN 0 AND 1),
+            proposed_test TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'proposed'
+                CHECK(status IN ('proposed', 'testing', 'supported', 'refuted', 'unresolved')),
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (business_id, investigation_id, hypothesis_id),
+            FOREIGN KEY (business_id, investigation_id)
+                REFERENCES inventio_investigations(business_id, investigation_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE INDEX idx_inventio_hypotheses_investigation
+        ON inventio_hypotheses(business_id, investigation_id, created_at)
+    """)
+
+    conn.execute("""
+        CREATE TABLE inventio_investigation_history (
+            history_id TEXT PRIMARY KEY,
+            business_id TEXT NOT NULL,
+            investigation_id TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision >= 1),
+            previous_state TEXT,
+            new_state TEXT NOT NULL,
+            previous_verdict TEXT,
+            new_verdict TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            UNIQUE(business_id, investigation_id, revision),
+            FOREIGN KEY (business_id, investigation_id)
+                REFERENCES inventio_investigations(business_id, investigation_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE INDEX idx_inventio_investigation_history
+        ON inventio_investigation_history(
+            business_id, investigation_id, revision
+        )
+    """)
+
+    for table in (
+        "inventio_investigation_history",
+        "inventio_hypotheses",
+    ):
+        conn.execute(f"""
+            CREATE TRIGGER {table}_no_update
+            BEFORE UPDATE ON {table}
+            BEGIN
+                SELECT RAISE(ABORT, 'INVENTIO records are append-only');
+            END
+        """)
+        conn.execute(f"""
+            CREATE TRIGGER {table}_no_delete
+            BEFORE DELETE ON {table}
+            BEGIN
+                SELECT RAISE(ABORT, 'INVENTIO records are append-only');
+            END
+        """)
+
+    conn.execute("""
+        CREATE TRIGGER inventio_investigations_no_delete
+        BEFORE DELETE ON inventio_investigations
+        BEGIN
+            SELECT RAISE(ABORT, 'INVENTIO investigations cannot be deleted');
+        END
+    """)
+
 MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
+    46: _migrate_v46_to_v47,
+    45: _migrate_v45_to_v46,
+    44: _migrate_v44_to_v45,
+    43: _migrate_v43_to_v44,
+    42: _migrate_v42_to_v43,
+    41: _migrate_v41_to_v42,
+    40: _migrate_v40_to_v41,
     1: _migrate_v1_to_v2,
     2: _migrate_v2_to_v3,
     3: _migrate_v3_to_v4,
@@ -2467,6 +3186,13 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     30: _migrate_v30_to_v31,
     31: _migrate_v31_to_v32,
     32: _migrate_v32_to_v33,
+    33: _migrate_v33_to_v34,
+    34: _migrate_v34_to_v35,
+    35: _migrate_v35_to_v36,
+    36: _migrate_v36_to_v37,
+    37: _migrate_v37_to_v38,
+    38: _migrate_v38_to_v39,
+    39: _migrate_v39_to_v40,
 }
 
 # Backwards-compatible name for callers that imported SCHEMA.

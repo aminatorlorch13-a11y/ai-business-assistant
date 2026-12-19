@@ -1,4 +1,6 @@
 import base64
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 import app.web.application as web_application
 from datetime import datetime, timedelta, timezone
 
@@ -6,6 +8,14 @@ from app.assistant.message import AssistantMessage
 from app.assistant.conversation import ConversationHistory, ConversationRole
 from app.ai.errors import AIProviderError
 from app.assistant.response import AssistantResponse
+from app.ai.confidence_assessment import (
+    AssessmentEvidence,
+    ConfidenceAssessment,
+    EvidenceAssessment,
+    EvidencePolarity,
+    ExecutionStatus,
+)
+from app.assistant.speech_direction import SpeechDirection, VocalizationEvent
 from app.commercial.trial import BusinessTrial
 from app.persistence.database import SQLiteDatabase
 from app.persistence.trial_repository import SQLiteTrialRepository
@@ -49,9 +59,60 @@ class FakeOrchestrator:
         )
 
 
+class ExpressiveFakeOrchestrator(FakeOrchestrator):
+    def handle(self, *args, **kwargs):
+        response = super().handle(*args, **kwargs)
+        return AssistantResponse(
+            response.business_id,
+            response.assistant_name,
+            response.message,
+            speech_direction=SpeechDirection(emotion="amused"),
+            vocalizations=(
+                VocalizationEvent("chuckle", 0),
+                VocalizationEvent("sigh", 10),
+            ),
+        )
+
+
 class FailingOrchestrator(FakeOrchestrator):
     def handle(self, *args, **kwargs):
         raise AIProviderError('provider API key=DO_NOT_LEAK')
+
+
+class AssessedFakeOrchestrator(FakeOrchestrator):
+    def handle(self, *args, **kwargs):
+        response = super().handle(*args, **kwargs)
+        assessment = ConfidenceAssessment(
+            understanding=EvidenceAssessment.from_evidence(
+                (),
+                "The test response does not claim that the user's intent was independently verified.",
+            ),
+            knowledge=EvidenceAssessment.from_evidence(
+                (),
+                "The test response makes no independently sourced factual claim.",
+            ),
+            delivery=EvidenceAssessment.from_evidence(
+                (
+                    AssessmentEvidence(
+                        source="test_fixture",
+                        detail="A test-only evidence item for API serialization.",
+                        polarity=EvidencePolarity.SUPPORTS,
+                    ),
+                ),
+                "The test fixture supplies one supporting delivery evidence item.",
+            ),
+            execution_status=ExecutionStatus.COMPLETED_UNVERIFIED,
+            execution_detail=(
+                "The test fixture represents an unverified completion; "
+                "no independent verification receipt is supplied."
+            ),
+        )
+        return AssistantResponse(
+            response.business_id,
+            response.assistant_name,
+            response.message,
+            confidence_assessments=(assessment,),
+        )
 
 
 def make_app(
@@ -93,9 +154,45 @@ def signup(client):
 
 
 def login(client):
+    if client.get("/api/me").status_code == 200:
+        return
     token = csrf(client)
     response = client.post("/api/auth/login", json={"email": "owner@example.com", "password": "correct horse battery staple"}, headers={"X-CSRF-Token": token})
     assert response.status_code == 200
+
+
+def test_signup_logs_in_and_login_logout_return_to_expected_pages(tmp_path):
+    app, _ = make_app(tmp_path)
+    client = app.test_client()
+    token = csrf(client)
+    response = client.post("/api/auth/signup", json={
+        "display_name": "Owner",
+        "email": "owner@example.com",
+        "password": "correct horse battery staple",
+        "business_name": "Example Business",
+        "assistant_name": "Orbit",
+        "assistant_voice": "male",
+    }, headers={"X-CSRF-Token": token})
+
+    assert response.status_code == 201
+    assert client.get("/api/me").status_code == 200
+    assert client.get("/dashboard").status_code == 200
+    assert client.get("/login").status_code == 302
+    assert client.get("/signup").status_code == 302
+
+    token = client.get_cookie("assistant_csrf").value
+    signed_out = client.post("/api/auth/logout", headers={"X-CSRF-Token": token})
+    assert signed_out.status_code == 200
+    assert client.get("/dashboard").status_code == 401
+    assert client.get("/").status_code == 200
+
+    token = csrf(client)
+    signed_in = client.post("/api/auth/login", json={
+        "email": "owner@example.com",
+        "password": "correct horse battery staple",
+    }, headers={"X-CSRF-Token": token})
+    assert signed_in.status_code == 200
+    assert client.get("/dashboard").status_code == 200
 
 
 def test_signup_login_me_and_assistant_execution(tmp_path):
@@ -116,6 +213,58 @@ def test_signup_login_me_and_assistant_execution(tmp_path):
     assert orchestrators[0].calls[0]["conversation_history"].turns == ()
     assert orchestrators[0].calls[0]["channel"] == "web"
     assert orchestrators[0].calls[0]["integration"] is None
+
+
+def test_assistant_api_returns_structured_confidence_assessments(tmp_path):
+    app, _ = make_app(
+        tmp_path,
+        orchestrator_factory=AssessedFakeOrchestrator,
+    )
+    client = app.test_client()
+    signup(client)
+    login(client)
+
+    response = client.post(
+        "/api/assistant/message",
+        json={"message": "check this task"},
+        headers={"X-CSRF-Token": client.get_cookie("assistant_csrf").value},
+    )
+
+    assert response.status_code == 200
+    payload = response.get_json()
+    assert len(payload["confidence_assessments"]) == 1
+
+    assessment = payload["confidence_assessments"][0]
+    assert assessment["understanding"]["outcome"] == "insufficient_evidence"
+    assert assessment["knowledge"]["outcome"] == "insufficient_evidence"
+    assert assessment["delivery"]["outcome"] == "supported"
+    assert assessment["delivery"]["evidence"] == [
+        {
+            "source": "test_fixture",
+            "detail": "A test-only evidence item for API serialization.",
+            "polarity": "supports",
+        }
+    ]
+    assert assessment["execution_status"] == "completed_unverified"
+    assert assessment["execution_receipt"] is None
+
+
+def test_assistant_api_always_returns_empty_confidence_assessment_list_when_absent(
+    tmp_path,
+):
+    app, _ = make_app(tmp_path)
+    client = app.test_client()
+    signup(client)
+    login(client)
+
+    response = client.post(
+        "/api/assistant/message",
+        json={"message": "hello"},
+        headers={"X-CSRF-Token": client.get_cookie("assistant_csrf").value},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["confidence_assessments"] == []
 
 
 def test_provider_failure_returns_safe_503_response(tmp_path):
@@ -415,6 +564,34 @@ def test_web_route_returns_injected_speech_audio_as_base64(tmp_path):
     assert request.text == "Received: speak this"
     assert request.voice == "male"
     assert request.speed == 1.0
+
+
+def test_web_route_passes_expressive_direction_and_vocalizations_to_synthesizer(tmp_path):
+    synthesizer = FakeSpeechSynthesizer(audio=b"expressive-mp3")
+    app, _ = make_app(
+        tmp_path,
+        orchestrator_factory=ExpressiveFakeOrchestrator,
+        speech_synthesizer=synthesizer,
+    )
+    client = app.test_client()
+    signup(client)
+    login(client)
+
+    response = client.post(
+        "/api/assistant/message",
+        json={"message": "speak this"},
+        headers={"X-CSRF-Token": client.get_cookie("assistant_csrf").value},
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["speech_available"] is True
+    assert len(synthesizer.calls) == 1
+    speech_request = synthesizer.calls[0]
+    assert speech_request.emotion == "amused"
+    assert speech_request.vocalizations == (
+        VocalizationEvent("chuckle", 0),
+        VocalizationEvent("sigh", 10),
+    )
 
 
 def test_web_route_keeps_text_when_speech_provider_fails(tmp_path):
@@ -922,3 +1099,41 @@ def test_business_member_cannot_cancel_subscription(tmp_path):
         "member-private-subscription"
     )["status"] == "pending"
 
+
+
+class GreetingOrchestrator(FakeOrchestrator):
+    def generate_greeting(self, message, **options):
+        self.greeting_message = message
+        self.greeting_options = options
+        return SimpleNamespace(response="Welcome back. Good to see you!")
+
+
+def test_greeting_uses_browser_timezone(tmp_path):
+    app, _ = make_app(tmp_path, orchestrator_factory=GreetingOrchestrator)
+    client = app.test_client()
+    signup(client)
+
+    timezone_name = "Africa/Johannesburg"
+    local_timezone = ZoneInfo(timezone_name)
+    expected_times = {
+        datetime.now(local_timezone).strftime("%A, %d %B %Y, %H:%M"),
+    }
+
+    token = client.get_cookie("assistant_csrf").value
+    response = client.post(
+        "/api/assistant/greeting",
+        json={"timezone": timezone_name},
+        headers={"X-CSRF-Token": token},
+    )
+
+    expected_times.add(
+        datetime.now(local_timezone).strftime("%A, %d %B %Y, %H:%M")
+    )
+
+    assert response.status_code == 200
+    orchestrator = app.extensions["test_orchestrators"][0]
+    assert any(
+        f"Local date and time: {expected}" in orchestrator.greeting_message.content
+        for expected in expected_times
+    )
+    assert "Welcome back." in response.get_json()["message"]

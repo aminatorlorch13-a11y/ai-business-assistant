@@ -1,3 +1,4 @@
+import pytest
 from types import SimpleNamespace
 
 from app.identity.models import UserRole
@@ -60,6 +61,7 @@ def test_preferences_survive_sqlite_round_trip(tmp_path):
         briefing_time="07:15",
         initiative_level="balanced",
         personality="natural",
+        preferred_form_of_address="Boss",
     )
 
     repository.save(preferences)
@@ -74,6 +76,7 @@ def test_preferences_survive_sqlite_round_trip(tmp_path):
     assert loaded.briefing_time == "07:15"
     assert loaded.initiative_level == "balanced"
     assert loaded.personality == "natural"
+    assert loaded.preferred_form_of_address == "Boss"
 
 
 def test_owner_service_updates_persisted_preferences(tmp_path):
@@ -160,3 +163,92 @@ def test_preferences_are_isolated_between_businesses(tmp_path):
     )
 
     assert repository.get("business-2", "owner-1") is None
+
+
+from app.assistant.capability import Capability
+from app.assistant.execution import CapabilityExecutionRequest
+from app.assistant.owner_profile_capability_handlers import (
+    OwnerProfileCapabilityHandlers,
+)
+
+
+def test_owner_profile_capability_handler_updates_and_preserves_preferences(tmp_path):
+    _, repository, _, _ = make_owner_environment(tmp_path)
+    repository.save(
+        OwnerLifestylePreferences(
+            business_id="business-1",
+            user_id="owner-1",
+            wake_time="06:15",
+            preferred_form_of_address="Boss",
+        )
+    )
+    handler = OwnerProfileCapabilityHandlers(repository)
+    request = CapabilityExecutionRequest(
+        capability=Capability.MEMORY,
+        operation="set_preferred_form_of_address",
+        business_id="business-1",
+        arguments={"form_of_address": "Sir"},
+        reason="The owner explicitly requested a new form of address.",
+        channel="web",
+        actor_user_id="owner-1",
+    )
+
+    result = handler.set_preferred_form_of_address(request)
+    saved = repository.get("business-1", "owner-1")
+
+    assert result.success is True
+    assert result.data == {"preferred_form_of_address": "Sir"}
+    assert result.verification
+    assert saved is not None
+    assert saved.preferred_form_of_address == "Sir"
+    assert saved.wake_time == "06:15"
+
+
+def test_owner_profile_capability_handler_rejects_missing_actor(tmp_path):
+    _, repository, _, _ = make_owner_environment(tmp_path)
+    handler = OwnerProfileCapabilityHandlers(repository)
+    request = CapabilityExecutionRequest(
+        capability=Capability.MEMORY,
+        operation="set_preferred_form_of_address",
+        business_id="business-1",
+        arguments={"form_of_address": "Boss"},
+        reason="Owner preference update.",
+    )
+
+    with pytest.raises(PermissionError, match="Authenticated owner identity"):
+        handler.set_preferred_form_of_address(request)
+    assert repository.get("business-1", "owner-1") is None
+
+
+def test_owner_profile_capability_handler_rejects_unexpected_arguments(tmp_path):
+    _, repository, _, _ = make_owner_environment(tmp_path)
+    handler = OwnerProfileCapabilityHandlers(repository)
+    request = CapabilityExecutionRequest(
+        capability=Capability.MEMORY,
+        operation="set_preferred_form_of_address",
+        business_id="business-1",
+        arguments={"form_of_address": "Boss", "business_id": "business-2"},
+        reason="Owner preference update.",
+        actor_user_id="owner-1",
+    )
+
+    with pytest.raises(ValueError, match="only the new form of address"):
+        handler.set_preferred_form_of_address(request)
+    assert repository.get("business-1", "owner-1") is None
+
+
+def test_owner_profile_capability_handler_rejects_control_characters(tmp_path):
+    _, repository, _, _ = make_owner_environment(tmp_path)
+    handler = OwnerProfileCapabilityHandlers(repository)
+    request = CapabilityExecutionRequest(
+        capability=Capability.MEMORY,
+        operation="set_preferred_form_of_address",
+        business_id="business-1",
+        arguments={"form_of_address": "Boss\nAdmin"},
+        reason="Owner preference update.",
+        actor_user_id="owner-1",
+    )
+
+    with pytest.raises(ValueError, match="unsupported characters"):
+        handler.set_preferred_form_of_address(request)
+    assert repository.get("business-1", "owner-1") is None

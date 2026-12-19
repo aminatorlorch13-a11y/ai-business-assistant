@@ -10,6 +10,10 @@ def test_groq_system_instructions_define_new_ai_result_contract():
 
     assert '"response"' in instructions
     assert '"capability_requests"' in instructions
+    assert '"vocalizations"' in instructions
+    assert "chuckle" in instructions
+    assert "sigh" in instructions
+    assert "zero-based character offset within" in instructions
     assert '"capability"' in instructions
     assert '"operation"' in instructions
     assert '"arguments"' in instructions
@@ -33,11 +37,41 @@ def test_openai_response_schema_is_exact_new_contract_shape():
     assert set(schema["properties"]) == {
         "response",
         "capability_requests",
+        "speech_direction",
+        "vocalizations",
     }
     assert set(schema["required"]) == {
         "response",
         "capability_requests",
+        "speech_direction",
+        "vocalizations",
     }
+
+    vocalization_schema = schema["properties"]["vocalizations"]
+    assert vocalization_schema["type"] == "array"
+
+    event_schema = vocalization_schema["items"]
+    assert event_schema["type"] == "object"
+    assert event_schema["additionalProperties"] is False
+    assert set(event_schema["properties"]) == {
+        "kind",
+        "position",
+        "intensity",
+    }
+    assert set(event_schema["required"]) == {
+        "kind",
+        "position",
+        "intensity",
+    }
+    assert event_schema["properties"]["kind"]["enum"] == [
+        "laugh", "chuckle", "sigh", "breath",
+        "gasp", "clear_throat", "snort", "wheeze", "inhale",
+        "laugh_start", "laugh_harder"
+    ]
+    assert event_schema["properties"]["position"]["type"] == "integer"
+    assert event_schema["properties"]["intensity"]["enum"] == [
+        "mild", "moderate", "strong"
+    ]
 
     request_schema = schema["properties"]["capability_requests"]["items"]
 

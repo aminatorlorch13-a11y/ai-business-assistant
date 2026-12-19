@@ -6,6 +6,7 @@ import json
 
 from app.persistence.database import SQLiteDatabase
 from app.integrations.models import IntegrationConnection
+from app.auth.session_security import hash_session_id
 
 
 def _now() -> str:
@@ -21,6 +22,146 @@ def _required(value: str, field: str) -> str:
 class SQLiteIntegrationRepository:
     def __init__(self, database: SQLiteDatabase) -> None:
         self.database = database
+
+    def approve_consent_proposal(
+        self,
+        *,
+        proposal_id: str,
+        session_id: str,
+        business_id: str,
+        user_id: str,
+        channel: str,
+        connection_id: str,
+    ) -> dict[str, str] | None:
+        """Atomically approve a pending proposal and grant its exact scope."""
+        values = (
+            proposal_id, session_id, business_id, user_id,
+            channel, connection_id,
+        )
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError("Consent approval identity fields are required.")
+
+        timestamp = _now()
+        session_hash = hash_session_id(session_id)
+
+        with self.database.transaction() as db:
+            session = db.execute("""
+                SELECT 1 FROM sessions
+                WHERE session_id_hash = ?
+                  AND user_id = ?
+                  AND business_id = ?
+                  AND revoked_at IS NULL
+                  AND expires_at > ?
+            """, (session_hash, user_id, business_id, timestamp)).fetchone()
+            if session is None:
+                raise PermissionError("An active authenticated session is required.")
+
+            proposal = db.execute("""
+                SELECT provider, scope, status, expires_at
+                FROM conversation_consent_proposals
+                WHERE proposal_id = ?
+                  AND session_id_hash = ?
+                  AND business_id = ?
+                  AND user_id = ?
+                  AND channel = ?
+            """, (
+                proposal_id, session_hash, business_id, user_id, channel,
+            )).fetchone()
+
+            if proposal is None or proposal["status"] != "pending":
+                raise PermissionError("Pending consent proposal not found.")
+
+            if proposal["expires_at"] <= timestamp:
+                db.execute("""
+                    UPDATE conversation_consent_proposals
+                    SET status = 'expired', resolved_at = ?
+                    WHERE proposal_id = ? AND status = 'pending'
+                """, (timestamp, proposal_id))
+                return None
+
+            connection = db.execute("""
+                SELECT provider FROM integration_connections
+                WHERE connection_id = ?
+                  AND business_id = ?
+                  AND user_id = ?
+                  AND status = 'active'
+            """, (connection_id, business_id, user_id)).fetchone()
+
+            if connection is None or connection["provider"] != proposal["provider"]:
+                raise PermissionError(
+                    "An active connection for the requested provider is required."
+                )
+
+            existing = db.execute("""
+                SELECT permission_id, revoked_at
+                FROM integration_permissions
+                WHERE connection_id = ?
+                  AND business_id = ?
+                  AND user_id = ?
+                  AND scope = ?
+            """, (
+                connection_id, business_id, user_id, proposal["scope"],
+            )).fetchone()
+
+            if existing is not None and existing["revoked_at"] is None:
+                raise PermissionError("This permission is already active.")
+
+            if existing is None:
+                db.execute("""
+                    INSERT INTO integration_permissions(
+                        permission_id, connection_id, business_id, user_id,
+                        scope, granted_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    str(uuid4()), connection_id, business_id, user_id,
+                    proposal["scope"], timestamp,
+                ))
+            else:
+                db.execute("""
+                    UPDATE integration_permissions
+                    SET granted_at = ?, revoked_at = NULL
+                    WHERE permission_id = ?
+                      AND connection_id = ?
+                      AND business_id = ?
+                      AND user_id = ?
+                """, (
+                    timestamp, existing["permission_id"], connection_id,
+                    business_id, user_id,
+                ))
+
+            updated = db.execute("""
+                UPDATE conversation_consent_proposals
+                SET status = 'approved', resolved_at = ?
+                WHERE proposal_id = ?
+                  AND status = 'pending'
+                  AND expires_at > ?
+            """, (timestamp, proposal_id, timestamp))
+
+            if updated.rowcount != 1:
+                raise PermissionError("Consent proposal is no longer valid.")
+
+            db.execute("""
+                INSERT INTO integration_audit_events(
+                    event_id, business_id, user_id, connection_id,
+                    event_type, created_at, details_json
+                ) VALUES (?, ?, ?, ?, 'permission_granted', ?, ?)
+            """, (
+                str(uuid4()), business_id, user_id, connection_id,
+                timestamp,
+                json.dumps({
+                    "provider": proposal["provider"],
+                    "scope": proposal["scope"],
+                    "consent_proposal_id": proposal_id,
+                    "channel": channel,
+                }),
+            ))
+
+            return {
+                "provider": proposal["provider"],
+                "scope": proposal["scope"],
+                "connection_id": connection_id,
+                "granted_at": timestamp,
+            }
 
     def create_oauth_attempt(
         self, *, state_hash: str, business_id: str, user_id: str,

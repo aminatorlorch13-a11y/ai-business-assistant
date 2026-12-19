@@ -4,7 +4,7 @@ from collections.abc import Mapping
 
 from app.assistant.ai_capability_request import AICapabilityRequest
 from app.assistant.ai_result import AIResult
-from app.assistant.speech_direction import SpeechDirection
+from app.assistant.speech_direction import SpeechDirection, VocalizationEvent
 from app.assistant.capability import Capability
 
 
@@ -33,7 +33,7 @@ class AICapabilityResponseParser:
         }
     )
 
-    ALLOWED_FIELDS = REQUIRED_FIELDS | frozenset({'speech_direction'})
+    ALLOWED_FIELDS = REQUIRED_FIELDS | frozenset({'speech_direction', 'vocalizations'})
 
     REQUEST_REQUIRED_FIELDS = frozenset(
         {
@@ -76,12 +76,74 @@ class AICapabilityResponseParser:
         speech_direction = self._parse_speech_direction(
             data.get('speech_direction')
         )
+        vocalizations = self._parse_vocalizations(
+            data.get('vocalizations', []),
+            response,
+        )
 
         return AIResult(
             response=response,
             capability_requests=capability_requests,
             speech_direction=speech_direction,
+            vocalizations=vocalizations,
         )
+
+    @staticmethod
+    def _parse_vocalizations(
+        value: object,
+        response: str | None,
+    ) -> tuple[VocalizationEvent, ...]:
+        if not isinstance(value, list):
+            raise ValueError("vocalizations must be a list.")
+
+        if value and (response is None or not response.strip()):
+            raise ValueError("Vocalizations require a conversational response.")
+
+        events = []
+        for index, item in enumerate(value):
+            if not isinstance(item, Mapping):
+                raise ValueError(
+                    f"Vocalization at index {index} must be a mapping."
+                )
+
+            allowed = {"kind", "position", "intensity"}
+            required = {"kind", "position"}
+            missing = required - item.keys()
+            unknown = item.keys() - allowed
+
+            if missing:
+                raise ValueError(
+                    f"Vocalization at index {index} is missing fields: "
+                    f"{sorted(missing)}."
+                )
+            if unknown:
+                raise ValueError(
+                    f"Vocalization at index {index} contains unknown fields: "
+                    f"{sorted(unknown)}."
+                )
+
+            try:
+                event = VocalizationEvent(
+                    kind=item["kind"],
+                    position=item["position"],
+                    intensity=item.get("intensity", "moderate"),
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid vocalization at index {index}: {exc}"
+                ) from exc
+
+            if event.position > len(response.strip()):
+                raise ValueError(
+                    f"Vocalization at index {index} is outside the response."
+                )
+
+            if events and event.position < events[-1].position:
+                raise ValueError("Vocalizations must be ordered by position.")
+
+            events.append(event)
+
+        return tuple(events)
 
     @staticmethod
     def _parse_speech_direction(value: object) -> SpeechDirection | None:

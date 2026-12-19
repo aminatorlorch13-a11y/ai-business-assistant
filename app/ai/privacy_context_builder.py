@@ -44,6 +44,7 @@ class PrivacyContextBuilder:
             conversation_text=conversation,
             memory_text=memory,
             automation_text=automation,
+            preferred_form_of_address=context.preferred_form_of_address or "",
         )
 
     def _build_conversation(self, context: AIContext) -> str:

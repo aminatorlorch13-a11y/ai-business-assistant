@@ -5,7 +5,20 @@ import os
 from collections.abc import Mapping
 
 from app.assistant.capability import Capability
+from app.inventio.evidence_repository import SQLiteInventioEvidenceRepository
+from app.inventio.investigation_repository import SQLiteInventioInvestigationRepository
+from app.persistence.business_repository import SQLiteBusinessRepository
+from app.assistant.research_capability_handlers import ResearchCapabilityHandlers
+from app.research.brave_search_provider import BraveSearchResearchProvider
+from app.research.free_search_providers import (
+    DuckDuckGoResearchProvider,
+    WikipediaResearchProvider,
+    GDELTResearchProvider,
+    HackerNewsResearchProvider,
+)
+from app.research.multi_source_provider import MultiSourceResearchProvider
 from app.assistant.capability_registry import build_capability_router
+from app.assistant.app_capability_handlers import AppCapabilityHandlers
 from app.assistant.capability_router import CapabilityRouter
 from app.forge.job_store import ForgeJobStore
 from app.forge.project_repository_store import ForgeProjectRepositoryStore
@@ -27,6 +40,7 @@ from app.identity.models import UserRole
 from app.memory.scoped_service import ScopedMemoryService
 from app.persistence.memory_repository import SQLiteMemoryRepository
 from app.persistence.safety_repository import SQLiteSafetyRepository
+from app.owner.repository import SQLiteOwnerLifestyleRepository
 from app.safety.enforcement import SafetyEnforcement
 from app.trust.capability_executor import CapabilityExecutor
 from app.trust.capability_operation_policy import CapabilityOperationPolicy
@@ -301,6 +315,8 @@ def build_production_capability_composition(
     *,
     database,
     integration_service=None,
+    app_action_handler=None,
+    weather_context_service=None,
 ) -> ProductionCapabilityComposition:
     """
     Build the production capability stack.
@@ -308,6 +324,24 @@ def build_production_capability_composition(
     Capability grants must be supplied explicitly by the application
     composition layer. No commercial status is converted into grants.
     """
+
+    research_providers = [
+        DuckDuckGoResearchProvider(),
+        WikipediaResearchProvider(),
+        GDELTResearchProvider(),
+        HackerNewsResearchProvider(),
+    ]
+
+    research_api_key = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
+    if research_api_key:
+        research_providers.append(
+            BraveSearchResearchProvider(api_key=research_api_key)
+        )
+
+    research_handler = ResearchCapabilityHandlers(
+        business_repository=SQLiteBusinessRepository(database),
+        provider=MultiSourceResearchProvider(research_providers),
+    )
 
     memory_repository = SQLiteMemoryRepository(database)
     memory_service = ScopedMemoryService(memory_repository)
@@ -324,14 +358,20 @@ def build_production_capability_composition(
         allowed_operations_by_role={
             UserRole.OWNER: {
                 Capability.MEMORY: frozenset(
-                    {"save", "get", "list", "delete"}
+                    {"save", "get", "list", "delete", "set_preferred_form_of_address"}
                 ),
                 Capability.FORGE: frozenset(
                     {"submit_job", "get_job", "list_jobs"}
                 ),
+                Capability.INVENTIO: frozenset(
+                    {"verify_evidence_integrity", "research"}
+                ),
                 Capability.COMMUNICATION: frozenset(
                     {"gmail_search", "gmail_read"}
                 ),
+                Capability.APP: frozenset({"whatsapp_send_message"}),
+                Capability.RESEARCH: frozenset({"search"}),
+                Capability.WEATHER: frozenset({"current"}),
             },
             UserRole.ADMIN: {
                 Capability.MEMORY: frozenset(
@@ -340,9 +380,15 @@ def build_production_capability_composition(
                 Capability.FORGE: frozenset(
                     {"submit_job", "get_job", "list_jobs"}
                 ),
+                Capability.INVENTIO: frozenset(
+                    {"verify_evidence_integrity", "research"}
+                ),
                 Capability.COMMUNICATION: frozenset(
                     {"gmail_search", "gmail_read"}
                 ),
+                Capability.APP: frozenset({"whatsapp_send_message"}),
+                Capability.RESEARCH: frozenset({"search"}),
+                Capability.WEATHER: frozenset({"current"}),
             },
             UserRole.MEMBER: {
                 Capability.MEMORY: frozenset(
@@ -356,6 +402,7 @@ def build_production_capability_composition(
         confirmation_by_operation={
             Capability.MEMORY: {
                 "save": True,
+                "set_preferred_form_of_address": False,
                 "get": False,
                 "list": False,
                 "delete": True,
@@ -368,6 +415,19 @@ def build_production_capability_composition(
             Capability.COMMUNICATION: {
                 "gmail_search": False,
                 "gmail_read": False,
+            },
+            Capability.APP: {
+                "whatsapp_send_message": True,
+            },
+            Capability.RESEARCH: {
+                "search": False,
+            },
+            Capability.WEATHER: {
+                "current": False,
+            },
+            Capability.INVENTIO: {
+                "verify_evidence_integrity": False,
+                "research": False,
             },
         }
     )
@@ -391,10 +451,30 @@ def build_production_capability_composition(
         sentinel_store=forge_sentinel_store,
     )
 
+    owner_profile_repository = SQLiteOwnerLifestyleRepository(database)
+
+    inventio_evidence_repository = SQLiteInventioEvidenceRepository(database)
+    inventio_investigation_repository = SQLiteInventioInvestigationRepository(database)
+    inventio_business_repository = SQLiteBusinessRepository(database)
+    inventio_research_provider = MultiSourceResearchProvider([
+        DuckDuckGoResearchProvider(),
+        WikipediaResearchProvider(),
+        GDELTResearchProvider(),
+        HackerNewsResearchProvider(),
+    ])
+
     router = build_capability_router(
         memory_service,
         forge_job_store=forge_job_store,
         gmail_integration_service=integration_service,
+        app_action_handler=app_action_handler,
+        inventio_evidence_repository=inventio_evidence_repository,
+        inventio_investigation_repository=inventio_investigation_repository,
+        inventio_business_repository=inventio_business_repository,
+        inventio_research_provider=inventio_research_provider,
+        research_handler=research_handler,
+        owner_profile_repository=owner_profile_repository,
+        weather_context_service=weather_context_service,
     )
 
     safety_repository = SQLiteSafetyRepository(database)

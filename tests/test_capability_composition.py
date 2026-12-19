@@ -1,3 +1,6 @@
+from app.identity.tenant import TenantContext
+from app.identity.models import AuthenticatedPrincipal, SessionScope, UserRole
+from app.assistant.execution import CapabilityExecutionRequest
 import pytest
 
 from app.assistant.capability import Capability
@@ -79,7 +82,12 @@ def test_production_composition_registers_only_real_operations(tmp_path):
         Capability.MEMORY, "delete"
     ) is True
 
-    assert composition.router.supports(Capability.RESEARCH) is False
+    # Research is registered through the free multi-source provider stack.
+    # Registration does not grant entitlement to any business.
+    assert composition.router.supports(Capability.RESEARCH) is True
+    assert composition.router.supports_operation(
+        Capability.RESEARCH, "search"
+    ) is True
     assert composition.router.supports(Capability.CALENDAR) is False
 
 
@@ -161,4 +169,70 @@ def test_composition_rejects_invalid_database_at_runtime(tmp_path):
     ):
         build_production_capability_composition(
             database=object(),
+        )
+
+
+def _production_composition(tmp_path, capabilities=None):
+    result = make_composition(tmp_path, capabilities=capabilities)
+    candidates = result if isinstance(result, tuple) else (result,)
+    composition = next(
+        (item for item in candidates if callable(
+            getattr(item, "executor_for_business", None)
+        )),
+        None,
+    )
+    if composition is None:
+        raise AssertionError(
+            "make_composition() did not return a production composition."
+        )
+    return composition
+
+
+def _production_research_request():
+    return CapabilityExecutionRequest(
+        capability=Capability.RESEARCH,
+        operation="search",
+        business_id="business-1",
+        arguments={"query": "latest market developments", "category": "general"},
+        reason="Owner requested current external research.",
+        channel="web",
+        actor_user_id="user-1",
+    )
+
+
+def _production_tenant(role):
+    return TenantContext(
+        business_id="business-1",
+        principal=AuthenticatedPrincipal(
+            user_id="user-1",
+            business_id="business-1",
+            role=role,
+            session_id="production-research-test-session",
+            scope=SessionScope.BUSINESS,
+        ),
+    )
+
+
+def test_production_executor_denies_research_without_explicit_entitlement(tmp_path):
+    composition = _production_composition(tmp_path)
+    executor = composition.executor_for_business("business-1")
+
+    with pytest.raises(PermissionError, match="research"):
+        executor.execute(
+            _production_research_request(),
+            tenant=_production_tenant(UserRole.OWNER),
+        )
+
+
+def test_production_executor_denies_member_research_even_with_entitlement(tmp_path):
+    composition = _production_composition(
+        tmp_path,
+        capabilities=frozenset({Capability.RESEARCH}),
+    )
+    executor = composition.executor_for_business("business-1")
+
+    with pytest.raises(PermissionError, match="not authorized"):
+        executor.execute(
+            _production_research_request(),
+            tenant=_production_tenant(UserRole.MEMBER),
         )

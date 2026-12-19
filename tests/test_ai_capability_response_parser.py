@@ -227,3 +227,106 @@ def test_parser_accepts_gmail_read_proposal() -> None:
     assert request.capability is Capability.COMMUNICATION
     assert request.operation == "gmail_read"
     assert request.arguments["message_id"] == "returned-message-id"
+
+
+def test_parser_accepts_valid_expressive_speech_metadata() -> None:
+    result = AICapabilityResponseParser().parse({
+        "response": "That is hilarious!",
+        "capability_requests": [],
+        "speech_direction": {
+            "emotion": "amused",
+            "delivery": "normal",
+            "pitch": None,
+        },
+        "vocalizations": [
+            {"kind": "chuckle", "position": 8, "intensity": "mild"},
+        ],
+    })
+
+    assert result.speech_direction is not None
+    assert result.speech_direction.emotion == "amused"
+    assert len(result.vocalizations) == 1
+    assert result.vocalizations[0].kind == "chuckle"
+    assert result.vocalizations[0].position == 8
+    assert result.vocalizations[0].intensity == "mild"
+
+
+def test_parser_defaults_missing_expressive_metadata() -> None:
+    result = AICapabilityResponseParser().parse({
+        "response": "Hello.",
+        "capability_requests": [],
+    })
+
+    assert result.speech_direction is None
+    assert result.vocalizations == ()
+
+
+def test_parser_rejects_unknown_vocalization_kind() -> None:
+    with pytest.raises(ValueError, match="Invalid vocalization"):
+        AICapabilityResponseParser().parse({
+            "response": "Hello.",
+            "capability_requests": [],
+            "vocalizations": [
+                {"kind": "scream", "position": 0},
+            ],
+        })
+
+
+def test_parser_rejects_boolean_vocalization_position() -> None:
+    with pytest.raises(ValueError, match="Invalid vocalization"):
+        AICapabilityResponseParser().parse({
+            "response": "Hello.",
+            "capability_requests": [],
+            "vocalizations": [
+                {"kind": "laugh", "position": True},
+            ],
+        })
+
+
+def test_parser_rejects_vocalization_outside_response() -> None:
+    with pytest.raises(ValueError, match="outside the response"):
+        AICapabilityResponseParser().parse({
+            "response": "Hello.",
+            "capability_requests": [],
+            "vocalizations": [
+                {"kind": "laugh", "position": 7},
+            ],
+        })
+
+
+def test_parser_rejects_unordered_vocalizations() -> None:
+    with pytest.raises(ValueError, match="ordered by position"):
+        AICapabilityResponseParser().parse({
+            "response": "Hello there.",
+            "capability_requests": [],
+            "vocalizations": [
+                {"kind": "laugh", "position": 8},
+                {"kind": "sigh", "position": 2},
+            ],
+        })
+
+
+def test_parser_rejects_vocalizations_without_response() -> None:
+    with pytest.raises(ValueError, match="require a conversational response"):
+        AICapabilityResponseParser().parse({
+            "response": None,
+            "capability_requests": [],
+            "vocalizations": [
+                {"kind": "sigh", "position": 0},
+            ],
+        })
+
+
+def test_parser_rejects_unknown_vocalization_fields() -> None:
+    with pytest.raises(ValueError, match="unknown fields"):
+        AICapabilityResponseParser().parse({
+            "response": "Hello.",
+            "capability_requests": [],
+            "vocalizations": [
+                {
+                    "kind": "laugh",
+                    "position": 0,
+                    "handler": "unsafe",
+                },
+            ],
+        })

@@ -6,6 +6,10 @@ from unittest.mock import Mock
 
 from app.assistant.ai_capability_request import AICapabilityRequest
 from app.assistant.ai_result import AIResult
+from app.ai.confidence_engine import (
+    AssessedCapabilityExecution,
+    ConfidenceAssessmentEngine,
+)
 from app.assistant.capability import Capability
 from app.assistant.capability_confirmation_service import (
     CapabilityConfirmationService,
@@ -91,6 +95,31 @@ def make_save_request() -> AICapabilityRequest:
 def make_structured_stack(tmp_path: Path):
     processor = Mock(spec=StructuredAssistantProcessor)
     executor = Mock(spec=CapabilityExecutor)
+    confidence_engine = ConfidenceAssessmentEngine()
+
+    def assessed_execution(request, *, tenant):
+        try:
+            execution_result = executor.execute(request, tenant=tenant)
+        except PermissionError as exc:
+            assessment = confidence_engine.assess_blocked(
+                request,
+                str(exc),
+            )
+            return AssessedCapabilityExecution(
+                result=None,
+                assessment=assessment,
+                error=str(exc),
+            )
+
+        return AssessedCapabilityExecution(
+            result=execution_result,
+            assessment=confidence_engine.assess_execution(
+                request,
+                execution_result,
+            ),
+        )
+
+    executor.execute_with_assessment.side_effect = assessed_execution
 
     database = SQLiteDatabase(tmp_path / "orchestrator.sqlite3")
     database.initialize()
@@ -358,7 +387,7 @@ def test_confirmation_executes_exact_pending_request_without_reprocessing_ai(tmp
     confirmation_id = first.message.split("Confirmation ID: ", 1)[1]
 
     second = orchestrator.handle(
-        message,
+        AssistantMessage(BUSINESS_ID, "Yes."),
         tenant=tenant,
         confirmation_id=confirmation_id,
         channel="web",
@@ -501,10 +530,7 @@ def test_successful_non_confirmed_capability_executes_through_executor(tmp_path)
     assert "Confirmation ID: " in first.message
     confirmation_id = first.message.split("Confirmation ID: ", 1)[1]
     result = orchestrator.handle(
-        AssistantMessage(
-                business_id=BUSINESS_ID,
-                content="Remember that the customer prefers email.",
-            ),
+        AssistantMessage(BUSINESS_ID, "Yes."),
         tenant=tenant,
         confirmation_id=confirmation_id,
     )
@@ -517,6 +543,89 @@ def test_successful_non_confirmed_capability_executes_through_executor(tmp_path)
     assert executed_request.capability is Capability.MEMORY
     assert executed_request.operation == "save"
     assert executed_request.business_id == BUSINESS_ID
+
+
+
+def test_research_proposal_uses_trusted_execution_context(tmp_path):
+    (
+        processor,
+        executor,
+        policy,
+        confirmation_service,
+        commercial_access,
+        _,
+    ) = make_structured_stack(tmp_path)
+
+    research_policy = CapabilityOperationPolicy(
+        confirmation_by_operation={
+            **policy.confirmation_by_operation,
+            Capability.RESEARCH: {"search": False},
+        }
+    )
+
+    processor.process.return_value = AIResult(
+        response=None,
+        capability_requests=(
+            AICapabilityRequest(
+                capability=Capability.RESEARCH,
+                operation="search",
+                arguments={
+                    "query": "latest market developments",
+                    "category": "general",
+                },
+                reason="Current external information is required.",
+                reversible=True,
+            ),
+        ),
+    )
+
+    executor.execute.return_value = CapabilityExecutionResult(
+        success=True,
+        capability=Capability.RESEARCH,
+        operation="search",
+        business_id=BUSINESS_ID,
+        data={
+            "headline": "Market research briefing",
+            "findings": [],
+            "sources": [],
+            "limitations": [],
+        },
+    )
+
+    orchestrator = make_orchestrator(
+        processor,
+        executor,
+        research_policy,
+        confirmation_service,
+        commercial_access,
+    )
+    tenant = make_tenant()
+
+    result = orchestrator.handle(
+        AssistantMessage(
+            business_id=BUSINESS_ID,
+            content="Research the latest market developments.",
+        ),
+        tenant=tenant,
+        channel="whatsapp",
+        integration="whatsapp-business",
+    )
+
+    assert "External research briefing" in result.message
+    executor.execute.assert_called_once()
+
+    execution_request = executor.execute.call_args.args[0]
+    assert execution_request.capability is Capability.RESEARCH
+    assert execution_request.operation == "search"
+    assert execution_request.arguments == {
+        "query": "latest market developments",
+        "category": "general",
+    }
+    assert execution_request.business_id == BUSINESS_ID
+    assert execution_request.actor_user_id == tenant.principal.user_id
+    assert execution_request.channel == "whatsapp"
+    assert execution_request.integration == "whatsapp-business"
+    assert executor.execute.call_args.kwargs["tenant"] is tenant
 
 
 def test_confirmation_survives_new_orchestrator_instance(tmp_path):
@@ -576,7 +685,7 @@ def test_confirmation_survives_new_orchestrator_instance(tmp_path):
     )
 
     result = second_orchestrator.handle(
-        message,
+        AssistantMessage(BUSINESS_ID, "Yes."),
         tenant=tenant,
         confirmation_id=confirmation_id,
         channel="web",
@@ -622,10 +731,7 @@ def test_execution_failure_is_returned_as_failure_not_success(tmp_path):
     assert "Confirmation ID: " in first.message
     confirmation_id = first.message.split("Confirmation ID: ", 1)[1]
     result = orchestrator.handle(
-        AssistantMessage(
-                business_id=BUSINESS_ID,
-                content="Remember that the customer prefers email.",
-            ),
+        AssistantMessage(BUSINESS_ID, "Yes."),
         tenant=tenant,
         confirmation_id=confirmation_id,
     )
@@ -669,10 +775,7 @@ def test_authenticated_tenant_is_forwarded_exactly_to_executor(tmp_path):
     assert "Confirmation ID: " in first.message
     confirmation_id = first.message.split("Confirmation ID: ", 1)[1]
     orchestrator.handle(
-        AssistantMessage(
-                business_id=BUSINESS_ID,
-                content="Remember that the customer prefers email.",
-            ),
+        AssistantMessage(BUSINESS_ID, "Yes."),
         tenant=tenant,
         confirmation_id=confirmation_id,
     )

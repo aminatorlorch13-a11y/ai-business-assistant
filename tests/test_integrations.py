@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from cryptography.fernet import Fernet
 
 from app.integrations.security import FernetSecretCipher
+from app.auth.session_security import hash_session_id
+from app.permissions.consent_repository import ConsentProposalRepository
+from app.permissions.consent_service import ConsentService
 from app.integrations.service import IntegrationService
 from app.persistence.database import SQLiteDatabase
 from app.persistence.integration_repository import SQLiteIntegrationRepository
@@ -810,3 +814,199 @@ def test_oauth_tampered_verifier_fails_closed(integration_setup):
             redirect_uri="https://example.com/oauth/callback",
         )
 
+
+
+def _create_consent_test_session(database, session_id="consent-session"):
+    now = datetime.now(timezone.utc)
+    with database.transaction() as db:
+        db.execute(
+            """
+            INSERT OR IGNORE INTO businesses(
+                business_id, name, owner_name, assistant_name, assistant_voice
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            ("business-a", "Consent Test Business", "Owner", "Assistant", "calm"),
+        )
+        db.execute(
+            """
+            INSERT OR IGNORE INTO users(user_id, display_name, email)
+            VALUES (?, ?, ?)
+            """,
+            ("user-a", "Consent Test User", "consent-test@example.com"),
+        )
+        db.execute(
+            """
+            INSERT INTO sessions(
+                session_id_hash, user_id, scope, business_id, role,
+                created_at, expires_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                hash_session_id(session_id), "user-a", "business",
+                "business-a", "owner", now.isoformat(),
+                (now + timedelta(hours=1)).isoformat(), now.isoformat(),
+            ),
+        )
+    return session_id
+
+
+def test_conversational_consent_atomically_grants_exact_scope_and_audits(integration_setup):
+    database, service, connection_id = integration_setup
+    session_id = _create_consent_test_session(database)
+    proposal_id = ConsentProposalRepository(database).create(
+        session_id=session_id, business_id="business-a", user_id="user-a",
+        channel="web", provider="gmail", scope="email.send",
+    )
+
+    result = SQLiteIntegrationRepository(database).approve_consent_proposal(
+        proposal_id=proposal_id, session_id=session_id,
+        business_id="business-a", user_id="user-a",
+        channel="web", connection_id=connection_id,
+    )
+
+    assert result["provider"] == "gmail"
+    assert result["scope"] == "email.send"
+    assert service.has_permission(
+        connection_id=connection_id, business_id="business-a",
+        user_id="user-a", scope="email.send",
+    )
+    assert service.has_permission(
+        connection_id=connection_id, business_id="business-a",
+        user_id="user-a", scope="email.read",
+    )
+
+    with database.connection() as db:
+        proposal = db.execute(
+            "SELECT status FROM conversation_consent_proposals WHERE proposal_id = ?",
+            (proposal_id,),
+        ).fetchone()
+        event = db.execute(
+            "SELECT details_json FROM integration_audit_events "
+            "WHERE connection_id = ? AND event_type = 'permission_granted'",
+            (connection_id,),
+        ).fetchone()
+
+    assert proposal["status"] == "approved"
+    assert event is not None
+    assert proposal_id in event["details_json"]
+
+
+def test_conversational_consent_is_bound_to_original_session(integration_setup):
+    database, service, connection_id = integration_setup
+    session_id = _create_consent_test_session(database, "original-session")
+    other_session = _create_consent_test_session(database, "other-session")
+    proposal_id = ConsentProposalRepository(database).create(
+        session_id=session_id, business_id="business-a", user_id="user-a",
+        channel="web", provider="gmail", scope="email.send",
+    )
+
+    with pytest.raises(PermissionError):
+        SQLiteIntegrationRepository(database).approve_consent_proposal(
+            proposal_id=proposal_id, session_id=other_session,
+            business_id="business-a", user_id="user-a",
+            channel="web", connection_id=connection_id,
+        )
+
+    assert not service.has_permission(
+        connection_id=connection_id, business_id="business-a",
+        user_id="user-a", scope="email.send",
+    )
+
+
+def test_expired_conversational_consent_is_marked_expired(integration_setup):
+    database, service, connection_id = integration_setup
+    session_id = _create_consent_test_session(database, "expired-session")
+    proposal_id = ConsentProposalRepository(database).create(
+        session_id=session_id, business_id="business-a", user_id="user-a",
+        channel="web", provider="gmail", scope="email.send",
+    )
+
+    with database.transaction() as db:
+        db.execute(
+            "UPDATE conversation_consent_proposals SET expires_at = ? WHERE proposal_id = ?",
+            ("2000-01-01T00:00:00+00:00", proposal_id),
+        )
+
+    result = SQLiteIntegrationRepository(database).approve_consent_proposal(
+        proposal_id=proposal_id, session_id=session_id,
+        business_id="business-a", user_id="user-a",
+        channel="web", connection_id=connection_id,
+    )
+
+    assert result is None
+    assert not service.has_permission(
+        connection_id=connection_id, business_id="business-a",
+        user_id="user-a", scope="email.send",
+    )
+
+    with database.connection() as db:
+        status = db.execute(
+            "SELECT status FROM conversation_consent_proposals WHERE proposal_id = ?",
+            (proposal_id,),
+        ).fetchone()["status"]
+
+    assert status == "expired"
+
+
+def test_consent_service_proposal_does_not_grant_access(integration_setup):
+    database, service, connection_id = integration_setup
+    session_id = _create_consent_test_session(database, "service-propose-session")
+    proposals = ConsentProposalRepository(database)
+    consent = ConsentService(proposals, SQLiteIntegrationRepository(database))
+
+    proposal_id = consent.propose(
+        session_id=session_id,
+        business_id="business-a",
+        user_id="user-a",
+        channel="web",
+        provider="gmail",
+        scope="email.send",
+    )
+
+    assert proposal_id
+    assert not service.has_permission(
+        connection_id=connection_id,
+        business_id="business-a",
+        user_id="user-a",
+        scope="email.send",
+    )
+
+    with database.connection() as db:
+        status = db.execute(
+            "SELECT status FROM conversation_consent_proposals WHERE proposal_id = ?",
+            (proposal_id,),
+        ).fetchone()["status"]
+
+    assert status == "pending"
+
+
+def test_consent_service_denial_does_not_grant_access(integration_setup):
+    database, service, connection_id = integration_setup
+    session_id = _create_consent_test_session(database, "service-deny-session")
+    proposals = ConsentProposalRepository(database)
+    consent = ConsentService(proposals, SQLiteIntegrationRepository(database))
+
+    proposal_id = consent.propose(
+        session_id=session_id,
+        business_id="business-a",
+        user_id="user-a",
+        channel="web",
+        provider="gmail",
+        scope="email.send",
+    )
+
+    result = consent.deny(
+        proposal_id=proposal_id,
+        session_id=session_id,
+        business_id="business-a",
+        user_id="user-a",
+        channel="web",
+    )
+
+    assert result["approved"] is False
+    assert not service.has_permission(
+        connection_id=connection_id,
+        business_id="business-a",
+        user_id="user-a",
+        scope="email.send",
+    )

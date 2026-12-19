@@ -7,7 +7,7 @@ class OwnerLifestyleService:
     EDITABLE_FIELDS = {
         "timezone","wake_time","sleep_time","work_start","work_end",
         "quiet_start","quiet_end","briefing_enabled","briefing_time",
-        "initiative_level","personality","preferred_channels",
+        "initiative_level","personality","preferred_form_of_address","preferred_channels",
         "critical_alerts_during_quiet",
     }
 

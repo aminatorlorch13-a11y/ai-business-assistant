@@ -402,6 +402,9 @@ def test_groq_outbound_request_respects_privacy_context(
     assert len(captured) == 1
 
     payload = captured[0]
+    assert payload["max_completion_tokens"] == 4096
+    assert payload["reasoning_effort"] == "medium"
+
     system_content = payload["messages"][0]["content"]
     user_content = payload["messages"][1]["content"]
     assert "Amination AI" in system_content

@@ -9,6 +9,7 @@ class PrivacyContext:
     conversation_text: str
     memory_text: str
     automation_text: str
+    preferred_form_of_address: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.business_id, str) or not self.business_id.strip():
@@ -18,6 +19,7 @@ class PrivacyContext:
             "conversation_text",
             "memory_text",
             "automation_text",
+            "preferred_form_of_address",
         ):
             value = getattr(self, name)
             if not isinstance(value, str):

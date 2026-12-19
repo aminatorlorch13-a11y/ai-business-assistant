@@ -3,48 +3,7 @@ from typing import ClassVar
 import math
 
 from app.models.voice import SUPPORTED_VOICES
-
-
-@dataclass(frozen=True)
-class VocalizationEvent:
-    """A non-verbal vocal event positioned inside spoken text."""
-
-    kind: str
-    position: int
-    intensity: str = "moderate"
-
-    SUPPORTED_KINDS: ClassVar[frozenset[str]] = frozenset({
-        "laugh",
-        "chuckle",
-        "sigh",
-        "breath",
-    })
-
-    SUPPORTED_INTENSITIES: ClassVar[frozenset[str]] = frozenset({
-        "mild",
-        "moderate",
-        "strong",
-    })
-
-    def __post_init__(self) -> None:
-        if self.kind not in self.SUPPORTED_KINDS:
-            raise ValueError(
-                f"Unsupported vocalization: {self.kind!r}."
-            )
-
-        if (
-            isinstance(self.position, bool)
-            or not isinstance(self.position, int)
-            or self.position < 0
-        ):
-            raise ValueError(
-                "Vocalization position must be a non-negative integer."
-            )
-
-        if self.intensity not in self.SUPPORTED_INTENSITIES:
-            raise ValueError(
-                f"Unsupported vocalization intensity: {self.intensity!r}."
-            )
+from app.assistant.speech_direction import VocalizationEvent
 
 
 @dataclass(frozen=True)

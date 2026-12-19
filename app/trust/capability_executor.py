@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from app.ai.confidence_engine import (
+    AssessedCapabilityExecution,
+    ConfidenceAssessmentEngine,
+)
 from app.assistant.capability_router import CapabilityRouter
 from app.assistant.execution import (
     CapabilityExecutionRequest,
@@ -62,6 +66,7 @@ class CapabilityExecutor:
         self._role_policy = role_policy
         self._router = router
         self._safety_enforcement = safety_enforcement
+        self._confidence_engine = ConfidenceAssessmentEngine()
 
     def authorize(
         self,
@@ -99,6 +104,19 @@ class CapabilityExecutor:
             if request.actor_user_id != tenant.principal.user_id:
                 raise PermissionError(
                     "Gmail operation actor does not match the authenticated user."
+                )
+
+        if (
+            request.capability.value == "app"
+            and request.operation == "whatsapp_send_message"
+        ):
+            if request.integration != "whatsapp_business":
+                raise PermissionError(
+                    "WhatsApp sends require the WhatsApp Business integration."
+                )
+            if request.actor_user_id != tenant.principal.user_id:
+                raise PermissionError(
+                    "WhatsApp actor does not match the authenticated user."
                 )
 
         self._role_policy.require(
@@ -143,7 +161,13 @@ class CapabilityExecutor:
         Denied requests never reach the capability router.
         """
         self.authorize(request, tenant=tenant)
+        return self._execute_authorized(request)
 
+    def _execute_authorized(
+        self,
+        request: CapabilityExecutionRequest,
+    ) -> CapabilityExecutionResult:
+        """Route an already-authorized request and validate its result."""
         result = self._router.route(request)
 
         if not isinstance(result, CapabilityExecutionResult):
@@ -168,3 +192,37 @@ class CapabilityExecutor:
             )
 
         return result
+
+    def execute_with_assessment(
+        self,
+        request: CapabilityExecutionRequest,
+        *,
+        tenant: TenantContext,
+    ) -> AssessedCapabilityExecution:
+        """Execute through the same trust boundary and return an evidence-based assessment.
+
+        Authorization denials are reported as BLOCKED and never reach routing.
+        Handler verification strings are not accepted as verified receipts.
+        """
+        try:
+            self.authorize(request, tenant=tenant)
+        except PermissionError as exc:
+            assessment = self._confidence_engine.assess_blocked(
+                request,
+                str(exc),
+            )
+            return AssessedCapabilityExecution(
+                result=None,
+                assessment=assessment,
+                error=str(exc),
+            )
+
+        result = self._execute_authorized(request)
+        assessment = self._confidence_engine.assess_execution(
+            request,
+            result,
+        )
+        return AssessedCapabilityExecution(
+            result=result,
+            assessment=assessment,
+        )

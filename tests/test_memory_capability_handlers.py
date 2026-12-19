@@ -49,6 +49,68 @@ def test_save_persists_memory_using_trusted_business_identity():
     assert result.business_id == "business-001"
     assert isinstance(result.data, Memory)
     assert result.data.business_id == "business-001"
+    assert "read back" in result.verification
+
+
+def test_save_rejects_missing_readback_record(monkeypatch):
+    repository = InMemoryMemoryRepository()
+    service = ScopedMemoryService(repository)
+    handlers = MemoryCapabilityHandlers(service)
+
+    monkeypatch.setattr(
+        service,
+        "get",
+        lambda business_id, memory_id: None,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="could not be verified by reading it back",
+    ):
+        handlers.save(
+            make_request(
+                "save",
+                {
+                    "memory_id": "memory-missing",
+                    "content": "Expected content.",
+                    "memory_type": "business_rule",
+                    "importance": 4,
+                },
+            )
+        )
+
+
+def test_save_rejects_mismatched_readback_record(monkeypatch):
+    repository = InMemoryMemoryRepository()
+    service = ScopedMemoryService(repository)
+    handlers = MemoryCapabilityHandlers(service)
+
+    def mismatched_readback(business_id, memory_id):
+        return Memory(
+            memory_id=memory_id,
+            business_id=business_id,
+            content="Different content.",
+            memory_type="business_rule",
+            importance=4,
+        )
+
+    monkeypatch.setattr(service, "get", mismatched_readback)
+
+    with pytest.raises(
+        RuntimeError,
+        match="read-back did not match",
+    ):
+        handlers.save(
+            make_request(
+                "save",
+                {
+                    "memory_id": "memory-mismatch",
+                    "content": "Expected content.",
+                    "memory_type": "business_rule",
+                    "importance": 4,
+                },
+            )
+        )
 
 
 def test_save_rejects_business_id_in_untrusted_arguments():
@@ -167,6 +229,7 @@ def test_delete_successfully_removes_memory():
 
     assert result.success is True
     assert result.data is True
+    assert "read-back" in result.verification
 
     lookup = handlers.get(
         make_request(
@@ -206,6 +269,7 @@ def test_delete_is_business_scoped():
 
     assert result.success is True
     assert result.data is False
+    assert result.verification is None
 
 
 @pytest.mark.parametrize(

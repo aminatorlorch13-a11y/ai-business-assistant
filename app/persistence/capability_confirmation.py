@@ -31,6 +31,19 @@ class CapabilityConfirmationRepository(Protocol):
     def get(self, confirmation_id: str) -> CapabilityConfirmation | None:
         ...
 
+    def list_pending(
+        self,
+        *,
+        session_id_hash: str,
+        user_id: str,
+        business_id: str,
+        role: UserRole,
+        channel: str | None,
+        now: datetime,
+        limit: int = 10,
+    ) -> list[CapabilityConfirmation]:
+        ...
+
     def consume(
         self,
         confirmation_id: str,
@@ -234,6 +247,52 @@ class SQLiteCapabilityConfirmationRepository:
                     ),
                 ),
             )
+
+    def list_pending(
+        self,
+        *,
+        session_id_hash: str,
+        user_id: str,
+        business_id: str,
+        role: UserRole,
+        channel: str | None,
+        now: datetime,
+        limit: int = 10,
+    ) -> list[CapabilityConfirmation]:
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 50:
+            raise ValueError("limit must be an integer between 1 and 50.")
+        now_storage = datetime_to_storage(now)
+        with self._database.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    confirmation_id, session_id_hash, user_id, business_id,
+                    role, capability, operation, arguments_json, reason,
+                    channel, integration, created_at, expires_at,
+                    consumed_at, revoked_at
+                FROM capability_confirmations
+                WHERE session_id_hash = ?
+                  AND user_id = ?
+                  AND business_id = ?
+                  AND role = ?
+                  AND channel IS ?
+                  AND consumed_at IS NULL
+                  AND revoked_at IS NULL
+                  AND expires_at > ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (
+                    session_id_hash,
+                    user_id,
+                    business_id,
+                    role.value,
+                    channel,
+                    now_storage,
+                    limit,
+                ),
+            ).fetchall()
+        return [self._from_row(row) for row in rows]
 
     def get(
         self,

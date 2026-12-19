@@ -724,3 +724,20 @@ input,select{
         transition: none;
     }
 }
+
+.confirmation-approve {
+    display: inline-block;
+    margin-top: 10px;
+    padding: 10px 16px;
+    border: 1px solid #c99b42;
+    border-radius: 9px;
+    background: #c99b42;
+    color: #171717;
+    font-weight: 700;
+    cursor: pointer;
+}
+
+.confirmation-approve:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}

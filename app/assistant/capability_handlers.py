@@ -60,13 +60,44 @@ class MemoryCapabilityHandlers:
 
         saved = self._memory_service.save(memory)
 
+        verified = self._memory_service.get(
+            request.business_id,
+            memory.memory_id,
+        )
+        if verified is None:
+            raise RuntimeError(
+                "Memory save could not be verified by reading it back."
+            )
+
+        expected = (
+            memory.memory_id,
+            memory.business_id,
+            memory.content,
+            memory.memory_type,
+            memory.importance,
+        )
+        actual = (
+            verified.memory_id,
+            verified.business_id,
+            verified.content,
+            verified.memory_type,
+            verified.importance,
+        )
+        if actual != expected:
+            raise RuntimeError(
+                "Memory read-back did not match the requested record."
+            )
+
         return CapabilityExecutionResult(
             success=True,
             capability=Capability.MEMORY,
             operation="save",
             business_id=request.business_id,
             data=saved,
-            verification="Memory was persisted for the trusted business.",
+            verification=(
+                "Memory was persisted and read back with matching "
+                "business scope and record fields."
+            ),
         )
 
     def get(
@@ -123,10 +154,30 @@ class MemoryCapabilityHandlers:
         self._require_request(request, "delete")
         self._require_arguments(request.arguments, {"memory_id"})
 
+        memory_id = self._require_string(
+            request.arguments,
+            "memory_id",
+        )
         deleted = self._memory_service.delete(
             request.business_id,
-            self._require_string(request.arguments, "memory_id"),
+            memory_id,
         )
+
+        verification = None
+        if deleted:
+            remaining = self._memory_service.get(
+                request.business_id,
+                memory_id,
+            )
+            if remaining is not None:
+                raise RuntimeError(
+                    "Memory deletion could not be verified by reading "
+                    "the record back."
+                )
+            verification = (
+                "Memory deletion was confirmed by a business-scoped "
+                "read-back showing the record is absent."
+            )
 
         return CapabilityExecutionResult(
             success=True,
@@ -134,10 +185,7 @@ class MemoryCapabilityHandlers:
             operation="delete",
             business_id=request.business_id,
             data=deleted,
-            verification=(
-                "Memory deletion was attempted within the trusted "
-                "business scope."
-            ),
+            verification=verification,
         )
 
     @staticmethod

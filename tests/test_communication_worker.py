@@ -59,7 +59,7 @@ def make_worker(provider=None, finish_result=True):
         "details": "Your report is ready.",
         "encrypted_endpoint": "encrypted-recipient",
         "endpoint_key_version": 1,
-        "identity_provider": "meta_whatsapp",
+        "identity_provider": "meta",
         "encrypted_identity": "encrypted-account",
         "identity_key_version": 1,
         "identity_status": "active",

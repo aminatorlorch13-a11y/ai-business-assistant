@@ -83,6 +83,10 @@ class ElevenLabsConfig:
         )
 
 
+class UnsupportedSpeechFeatureError(ValueError):
+    """A valid speech request uses features unsupported by this model."""
+
+
 class ElevenLabsSpeechEngine:
     """Generate actual MP3 audio bytes; playback is handled by the web browser."""
 
@@ -101,6 +105,13 @@ class ElevenLabsSpeechEngine:
         "chuckle": "[chuckles]",
         "sigh": "[sighs]",
         "breath": "[exhales]",
+        "gasp": "[gasps]",
+        "clear_throat": "[clears throat]",
+        "snort": "[snorts]",
+        "wheeze": "[wheezing]",
+        "inhale": "[inhales deeply]",
+        "laugh_start": "[starts laughing]",
+        "laugh_harder": "[laughs harder]",
     }
 
     EMOTION_TAGS = {
@@ -147,7 +158,7 @@ class ElevenLabsSpeechEngine:
 
         if model_id not in self.TAG_SUPPORTED_MODELS:
             if needs_audio_tags:
-                raise ValueError(
+                raise UnsupportedSpeechFeatureError(
                     "This ElevenLabs model does not support expressive audio tags. "
                     "Use a compatible expressive model to enable vocal expressions."
                 )
@@ -155,13 +166,13 @@ class ElevenLabsSpeechEngine:
             return speech_request.text
 
         if speech_request.pitch is not None:
-            raise ValueError(
+            raise UnsupportedSpeechFeatureError(
                 "Numeric pitch control is not implemented for this "
                 "ElevenLabs model."
             )
 
         if speech_request.speed != 1.0:
-            raise ValueError(
+            raise UnsupportedSpeechFeatureError(
                 "This ElevenLabs expressive model does not support "
                 "the numeric speed setting. Use speed=1.0."
             )
@@ -182,7 +193,7 @@ class ElevenLabsSpeechEngine:
                 )
 
             if event.intensity != "moderate":
-                raise ValueError(
+                raise UnsupportedSpeechFeatureError(
                     "Non-moderate vocalization intensity is not yet "
                     "implemented for ElevenLabs."
                 )
@@ -285,7 +296,21 @@ class ElevenLabsSpeechEngine:
         if voice_id is None:
             raise ValueError("Unsupported voice selection.")
 
-        payload = self._build_payload(speech_request)
+        try:
+            payload = self._build_payload(speech_request)
+        except UnsupportedSpeechFeatureError:
+            # Preserve the spoken response when this model cannot express
+            # optional vocal features. Retry once with ordinary speech.
+            neutral_request = SpeechRequest(
+                text=speech_request.text,
+                voice=speech_request.voice,
+                speed=1.0,
+                emotion="neutral",
+                delivery="normal",
+                pitch=None,
+                vocalizations=(),
+            )
+            payload = self._build_payload(neutral_request)
 
         url = (
             f"{self.ENDPOINT}/{quote(voice_id, safe='')}/stream"

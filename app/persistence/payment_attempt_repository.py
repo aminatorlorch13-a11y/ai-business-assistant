@@ -118,6 +118,21 @@ class SQLitePaymentAttemptRepository:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    def get_attempt_for_business(
+        self, *, business_id: str, attempt_id: str
+    ) -> dict | None:
+        _required(business_id, "business_id", 128)
+        _required(attempt_id, "attempt_id", 128)
+
+        with self._database.connection() as connection:
+            row = connection.execute(
+                """SELECT * FROM payment_attempts
+                   WHERE business_id = ? AND attempt_id = ?""",
+                (business_id, attempt_id),
+            ).fetchone()
+
+        return dict(row) if row is not None else None
+
     def get_by_idempotency_key(
         self, *, business_id: str, idempotency_key: str
     ) -> dict | None:
@@ -129,6 +144,22 @@ class SQLitePaymentAttemptRepository:
                    WHERE business_id = ? AND idempotency_key = ?""",
                 (business_id, idempotency_key),
             ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_by_provider_payment_id(
+        self, *, provider: str, provider_payment_id: str
+    ) -> dict | None:
+        """Find the unique attempt associated with a provider payment reference."""
+        _required(provider, "provider", 128)
+        _required(provider_payment_id, "provider_payment_id", 256)
+
+        with self._database.connection() as connection:
+            row = connection.execute(
+                """SELECT * FROM payment_attempts
+                   WHERE provider = ? AND provider_payment_id = ?""",
+                (provider, provider_payment_id),
+            ).fetchone()
+
         return dict(row) if row is not None else None
 
     def find_open_attempt(
@@ -202,6 +233,68 @@ class SQLitePaymentAttemptRepository:
             updated = connection.execute(
                 "SELECT * FROM payment_attempts WHERE attempt_id = ?",
                 (attempt_id,),
+            ).fetchone()
+            return dict(updated)
+
+    def record_provider_payment_id(
+        self,
+        *,
+        attempt_id: str,
+        business_id: str,
+        provider_payment_id: str,
+        now: datetime,
+    ) -> dict:
+        """Record a provider payment reference without confirming settlement."""
+        _required(attempt_id, "attempt_id", 128)
+        _required(business_id, "business_id", 128)
+        _required(provider_payment_id, "provider_payment_id", 256)
+        timestamp = datetime_to_storage(now)
+
+        with self._database.transaction() as connection:
+            row = connection.execute(
+                """SELECT * FROM payment_attempts
+                   WHERE attempt_id = ? AND business_id = ?""",
+                (attempt_id, business_id),
+            ).fetchone()
+
+            if row is None:
+                raise ValueError(
+                    "Payment attempt does not belong to this business."
+                )
+
+            if row["status"] not in {"created", "checkout_created", "pending"}:
+                raise ValueError(
+                    "Provider payment ID cannot be recorded in the current state."
+                )
+
+            existing_id = row["provider_payment_id"]
+            if existing_id is not None:
+                if existing_id == provider_payment_id:
+                    return dict(row)
+                raise ValueError("Provider payment ID cannot be replaced.")
+
+            try:
+                connection.execute(
+                    """UPDATE payment_attempts
+                       SET provider_payment_id = ?, updated_at = ?
+                       WHERE attempt_id = ? AND business_id = ?
+                         AND provider_payment_id IS NULL""",
+                    (
+                        provider_payment_id,
+                        timestamp,
+                        attempt_id,
+                        business_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    "Provider payment identifier is already in use."
+                ) from exc
+
+            updated = connection.execute(
+                """SELECT * FROM payment_attempts
+                   WHERE attempt_id = ? AND business_id = ?""",
+                (attempt_id, business_id),
             ).fetchone()
             return dict(updated)
 

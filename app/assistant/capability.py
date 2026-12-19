@@ -16,11 +16,14 @@ class Capability(str, Enum):
     MEMORY = "memory"
     RESEARCH = "research"
     MAPS = "maps"
+    WEATHER = "weather"
     CALENDAR = "calendar"
     AUTOMATION = "automation"
     COMMUNICATION = "communication"
+    APP = "app"
     BUSINESS_DATA = "business_data"
     VOICE = "voice"
+    INVENTIO = "inventio"
     FORGE = "forge"
 
 

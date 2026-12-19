@@ -6,6 +6,7 @@ from app.commercial.purchase_record import PurchaseRecord
 from app.commercial.trial import BusinessTrial
 from app.persistence.database import SQLiteDatabase
 from app.persistence.serialization import datetime_to_storage
+from app.commercial.payment_attempt_settlement import settle_payment_attempt_on_connection
 
 
 class SQLiteCommercialTransaction:
@@ -51,6 +52,22 @@ class SQLiteCommercialTransaction:
             if exists is not None:
                 return False
             raise ValueError("Verified purchase cannot be persisted.")
+
+    def settle_subscription_payment(
+        self,
+        record: PurchaseRecord,
+        *,
+        payment_attempt_id: str,
+        provider_payment_id: str,
+    ) -> bool:
+        """Settle a verified subscription payment in this transaction."""
+        connection = self._ensure_open()
+        return settle_payment_attempt_on_connection(
+            connection,
+            record,
+            attempt_id=payment_attempt_id,
+            provider_payment_id=provider_payment_id,
+        )
 
     def activate_business(self, business_id: str) -> None:
         connection = self._ensure_open()

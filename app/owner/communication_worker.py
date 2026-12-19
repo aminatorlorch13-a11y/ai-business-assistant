@@ -161,7 +161,7 @@ class CommunicationDeliveryWorker:
             if (
                 context["identity_status"] != "active"
                 or not context["encrypted_identity"]
-                or "whatsapp" not in str(context["identity_provider"]).casefold()
+                or str(context["identity_provider"]).casefold() != "meta"
             ):
                 self._finish(
                     attempt,

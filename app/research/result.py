@@ -34,6 +34,7 @@ class ResearchFinding:
 
     statement: str
     significance: str
+    source_url: str | None = None
 
     def __post_init__(self) -> None:
         fields = {
@@ -49,6 +50,12 @@ class ResearchFinding:
                 raise ValueError(
                     f"{field_name} must be a non-empty string."
                 )
+
+        if self.source_url is not None:
+            if not isinstance(self.source_url, str):
+                raise TypeError("source_url must be a string or None.")
+            if not self.source_url.strip():
+                raise ValueError("source_url cannot be empty.")
 
 
 @dataclass(frozen=True)

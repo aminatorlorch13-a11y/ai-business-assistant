@@ -17,6 +17,7 @@ from app.assistant.execution import (
 )
 from app.assistant.message import AssistantMessage
 from app.assistant.orchestrator import AssistantOrchestrator
+from app.assistant.speech_direction import SpeechDirection, VocalizationEvent
 from app.assistant.structured_processor import StructuredAssistantProcessor
 from app.commercial.access import BusinessAccessService
 from app.commercial.state import BusinessCommercialState, CommercialStatus
@@ -29,6 +30,10 @@ from app.persistence.capability_confirmation import (
 )
 from app.persistence.database import SQLiteDatabase
 from app.trust.capability_executor import CapabilityExecutor
+from app.ai.confidence_engine import (
+    AssessedCapabilityExecution,
+    ConfidenceAssessmentEngine,
+)
 from app.trust.capability_operation_policy import CapabilityOperationPolicy
 
 
@@ -78,6 +83,28 @@ def make_save_request() -> AICapabilityRequest:
 def make_structured_stack(tmp_path: Path):
     processor = Mock(spec=StructuredAssistantProcessor)
     executor = Mock(spec=CapabilityExecutor)
+    confidence_engine = ConfidenceAssessmentEngine()
+
+    def assessed_execution(request, *, tenant):
+        try:
+            execution_result = executor.execute(request, tenant=tenant)
+        except PermissionError as exc:
+            assessment = confidence_engine.assess_blocked(request, str(exc))
+            return AssessedCapabilityExecution(
+                result=None,
+                assessment=assessment,
+                error=str(exc),
+            )
+
+        return AssessedCapabilityExecution(
+            result=execution_result,
+            assessment=confidence_engine.assess_execution(
+                request,
+                execution_result,
+            ),
+        )
+
+    executor.execute_with_assessment.side_effect = assessed_execution
 
     database = SQLiteDatabase(tmp_path / "orchestrator.sqlite3")
     database.initialize()
@@ -209,6 +236,7 @@ def make_orchestrator(
     policy,
     confirmation_service,
     commercial_access,
+    owner_attention_service=None,
 ):
     return AssistantOrchestrator(
         business=make_business(),
@@ -217,6 +245,7 @@ def make_orchestrator(
         capability_operation_policy=policy,
         confirmation_service=confirmation_service,
         commercial_access=commercial_access,
+        owner_attention_service=owner_attention_service,
     )
 
 
@@ -257,7 +286,10 @@ def test_orchestrator_executes_interpreted_action(tmp_path):
     assert "Confirmation ID: " in first.message
     confirmation_id = first.message.split("Confirmation ID: ", 1)[1]
     result = orchestrator.handle(
-        message,
+        AssistantMessage(
+            business_id=BUSINESS_ID,
+            content="yes",
+        ),
         tenant=tenant,
         confirmation_id=confirmation_id,
     )
@@ -339,7 +371,7 @@ def test_orchestrator_does_not_return_success_when_execution_fails(tmp_path):
     result = orchestrator.handle(
         AssistantMessage(
                 business_id=BUSINESS_ID,
-                content="Please remember this.",
+                content="yes",
             ),
         tenant=tenant,
         confirmation_id=confirmation_id,
@@ -388,7 +420,7 @@ def test_orchestrator_forwards_authenticated_tenant_to_executor(tmp_path):
     orchestrator.handle(
         AssistantMessage(
                 business_id=BUSINESS_ID,
-                content="Please remember this.",
+                content="yes",
             ),
         tenant=tenant,
         confirmation_id=confirmation_id,
@@ -611,3 +643,173 @@ def test_gmail_read_only_operations_preserve_authenticated_context(
     assert execution_request.integration == "gmail"
     assert execution_request.channel == "web"
     assert dict(execution_request.arguments) == arguments
+
+
+def _handle_speech_test_result(tmp_path, ai_result):
+    (
+        processor,
+        executor,
+        policy,
+        confirmation_service,
+        commercial_access,
+        _database,
+    ) = make_structured_stack(tmp_path)
+    processor.process.return_value = ai_result
+    orchestrator = make_orchestrator(
+        processor,
+        executor,
+        policy,
+        confirmation_service,
+        commercial_access,
+    )
+    response = orchestrator.handle(
+        AssistantMessage(
+            business_id=BUSINESS_ID,
+            content="Hello.",
+        ),
+        tenant=make_tenant(),
+    )
+    return response, executor
+
+
+def test_orchestrator_infers_speech_direction_when_ai_does_not_supply_one(
+    tmp_path,
+):
+    response, _executor = _handle_speech_test_result(
+        tmp_path,
+        AIResult(response="Congratulations! You did it."),
+    )
+
+    assert response.speech_direction == SpeechDirection(emotion="excited")
+
+
+def test_orchestrator_preserves_explicit_ai_speech_direction(tmp_path):
+    explicit_direction = SpeechDirection(emotion="soothing", delivery="soft")
+    response, _executor = _handle_speech_test_result(
+        tmp_path,
+        AIResult(
+            response="Congratulations! You did it.",
+            speech_direction=explicit_direction,
+        ),
+    )
+
+    assert response.speech_direction is explicit_direction
+
+
+def test_orchestrator_does_not_infer_direction_for_capability_only_response(
+    tmp_path,
+):
+    response, executor = _handle_speech_test_result(
+        tmp_path,
+        AIResult(capability_requests=(make_save_request(),)),
+    )
+
+    assert response.speech_direction is None
+    assert response.vocalizations == ()
+    assert "won't save a memory" in response.message
+    executor.execute.assert_not_called()
+
+
+def test_orchestrator_preserves_ai_proposed_vocalizations(tmp_path):
+    vocalizations = (VocalizationEvent(kind="chuckle", position=5),)
+    response, _executor = _handle_speech_test_result(
+        tmp_path,
+        AIResult(
+            response="Haha, that is funny.",
+            vocalizations=vocalizations,
+        ),
+    )
+
+    assert response.vocalizations == vocalizations
+
+
+def test_owner_briefing_returns_recorded_attention_sections(tmp_path):
+    processor, executor, policy, confirmation_service, commercial_access, _database = (
+        make_structured_stack(tmp_path)
+    )
+    attention = Mock()
+    attention.build_owner_briefing.return_value = {
+        "events_included": 1,
+        "sections": {
+            "delivery_confirmed": [{
+                "severity": "high",
+                "title": "Daily report sent",
+                "details": "Sent to the owner.",
+            }],
+            "owner_acknowledged": [],
+            "failed_or_not_delivered": [],
+            "waiting_or_deferred": [],
+        },
+    }
+    orchestrator = make_orchestrator(
+        processor, executor, policy, confirmation_service, commercial_access,
+        owner_attention_service=attention,
+    )
+    tenant = make_tenant()
+
+    response = orchestrator.handle(
+        AssistantMessage(
+            business_id=BUSINESS_ID,
+            content="Brief me on what you did and what you left out.",
+        ),
+        tenant=tenant,
+    )
+
+    assert "Delivery confirmed (1)" in response.message
+    assert "Daily report sent" in response.message
+    assert "Failed or not delivered (0)" in response.message
+    assert "does not prove the underlying task was completed" in response.message
+    attention.build_owner_briefing.assert_called_once_with(
+        tenant.principal, BUSINESS_ID,
+    )
+    processor.process.assert_not_called()
+    executor.execute.assert_not_called()
+
+
+def test_non_owner_cannot_access_owner_briefing(tmp_path):
+    processor, executor, policy, confirmation_service, commercial_access, _database = (
+        make_structured_stack(tmp_path)
+    )
+    attention = Mock()
+    orchestrator = make_orchestrator(
+        processor, executor, policy, confirmation_service, commercial_access,
+        owner_attention_service=attention,
+    )
+    principal = AuthenticatedPrincipal(
+        user_id="user-001",
+        business_id=BUSINESS_ID,
+        role=UserRole.ADMIN,
+        session_id="session-admin",
+    )
+    tenant = TenantContext(business_id=BUSINESS_ID, principal=principal)
+
+    response = orchestrator.handle(
+        AssistantMessage(business_id=BUSINESS_ID, content="Brief me."),
+        tenant=tenant,
+    )
+
+    assert "only to the authenticated business owner" in response.message
+    attention.build_owner_briefing.assert_not_called()
+    processor.process.assert_not_called()
+    executor.execute.assert_not_called()
+
+
+def test_ordinary_message_does_not_trigger_owner_briefing(tmp_path):
+    processor, executor, policy, confirmation_service, commercial_access, _database = (
+        make_structured_stack(tmp_path)
+    )
+    processor.process.return_value = AIResult(response="Hello there.")
+    attention = Mock()
+    orchestrator = make_orchestrator(
+        processor, executor, policy, confirmation_service, commercial_access,
+        owner_attention_service=attention,
+    )
+
+    response = orchestrator.handle(
+        AssistantMessage(business_id=BUSINESS_ID, content="Hello."),
+        tenant=make_tenant(),
+    )
+
+    assert response.message == "Hello there."
+    attention.build_owner_briefing.assert_not_called()
+    processor.process.assert_called_once()

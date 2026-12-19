@@ -89,6 +89,43 @@ def test_create_and_retrieve_payment_attempt(setup):
     assert retrieved == created
 
 
+def test_get_attempt_for_business_returns_owned_attempt(setup):
+    _, repository = setup
+    create_attempt(repository)
+
+    result = repository.get_attempt_for_business(
+        business_id="business-a",
+        attempt_id="attempt-a",
+    )
+
+    assert result is not None
+    assert result["attempt_id"] == "attempt-a"
+    assert result["business_id"] == "business-a"
+
+
+def test_get_attempt_for_business_hides_another_business_attempt(setup):
+    _, repository = setup
+    create_attempt(repository)
+
+    result = repository.get_attempt_for_business(
+        business_id="business-b",
+        attempt_id="attempt-a",
+    )
+
+    assert result is None
+
+
+def test_get_attempt_for_business_returns_none_for_unknown_attempt(setup):
+    _, repository = setup
+
+    result = repository.get_attempt_for_business(
+        business_id="business-a",
+        attempt_id="missing-attempt",
+    )
+
+    assert result is None
+
+
 def test_get_by_idempotency_key(setup):
     _, repository = setup
     create_attempt(repository)
@@ -301,6 +338,132 @@ def test_duplicate_provider_payment_identifier_is_protected_by_schema(setup):
                    WHERE attempt_id = ?""",
                 ("payment-shared", "attempt-b"),
             )
+
+
+def test_provider_payment_identifier_is_recorded_without_settlement(setup):
+    _, repository = setup
+    create_attempt(repository)
+
+    repository.record_checkout(
+        attempt_id="attempt-a",
+        business_id="business-a",
+        checkout_url=CHECKOUT_URL,
+        provider_checkout_id="checkout-123",
+        now=NOW,
+    )
+
+    result = repository.record_provider_payment_id(
+        attempt_id="attempt-a",
+        business_id="business-a",
+        provider_payment_id="payment-123",
+        now=NOW + timedelta(minutes=1),
+    )
+
+    assert result["provider_payment_id"] == "payment-123"
+    assert result["status"] == "checkout_created"
+
+
+def test_provider_payment_identifier_recording_is_idempotent(setup):
+    _, repository = setup
+    create_attempt(repository)
+
+    first = repository.record_provider_payment_id(
+        attempt_id="attempt-a",
+        business_id="business-a",
+        provider_payment_id="payment-123",
+        now=NOW,
+    )
+    repeated = repository.record_provider_payment_id(
+        attempt_id="attempt-a",
+        business_id="business-a",
+        provider_payment_id="payment-123",
+        now=NOW + timedelta(minutes=1),
+    )
+
+    assert repeated == first
+    assert repeated["status"] == "created"
+
+
+def test_provider_payment_identifier_cannot_be_replaced(setup):
+    _, repository = setup
+    create_attempt(repository)
+
+    repository.record_provider_payment_id(
+        attempt_id="attempt-a",
+        business_id="business-a",
+        provider_payment_id="payment-123",
+        now=NOW,
+    )
+
+    with pytest.raises(ValueError, match="cannot be replaced"):
+        repository.record_provider_payment_id(
+            attempt_id="attempt-a",
+            business_id="business-a",
+            provider_payment_id="payment-456",
+            now=NOW + timedelta(minutes=1),
+        )
+
+
+def test_tenant_cannot_record_provider_payment_id_for_another_business(setup):
+    _, repository = setup
+    create_attempt(repository)
+
+    with pytest.raises(ValueError, match="does not belong"):
+        repository.record_provider_payment_id(
+            attempt_id="attempt-a",
+            business_id="business-b",
+            provider_payment_id="payment-123",
+            now=NOW,
+        )
+
+    assert repository.get_attempt("attempt-a")["provider_payment_id"] is None
+
+
+def test_duplicate_provider_payment_identifier_is_rejected_by_repository(setup):
+    _, repository = setup
+    create_attempt(repository)
+
+    create_attempt(
+        repository,
+        attempt_id="attempt-b",
+        idempotency_key="request-b",
+    )
+
+    repository.record_provider_payment_id(
+        attempt_id="attempt-a",
+        business_id="business-a",
+        provider_payment_id="payment-shared",
+        now=NOW,
+    )
+
+    with pytest.raises(ValueError, match="already in use"):
+        repository.record_provider_payment_id(
+            attempt_id="attempt-b",
+            business_id="business-a",
+            provider_payment_id="payment-shared",
+            now=NOW,
+        )
+
+    assert repository.get_attempt("attempt-b")["provider_payment_id"] is None
+
+
+def test_terminal_attempt_cannot_receive_provider_payment_identifier(setup):
+    _, repository = setup
+    create_attempt(repository)
+    repository.update_status(
+        attempt_id="attempt-a",
+        business_id="business-a",
+        status="failed",
+        now=NOW,
+    )
+
+    with pytest.raises(ValueError, match="current state"):
+        repository.record_provider_payment_id(
+            attempt_id="attempt-a",
+            business_id="business-a",
+            provider_payment_id="payment-123",
+            now=NOW + timedelta(minutes=1),
+        )
 
 
 def test_status_transitions_and_open_attempt_lookup(setup):
