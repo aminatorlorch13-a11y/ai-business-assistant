@@ -391,10 +391,24 @@ def build_production_capability_composition(
                 Capability.WEATHER: frozenset({"current"}),
             },
             UserRole.MEMBER: {
+                # Members can use customer-facing business capabilities.
+                # Destructive memory actions and owner-profile changes remain
+                # restricted to business administrators/owners.
                 Capability.MEMORY: frozenset(
                     {"save", "get", "list"}
                 ),
-                Capability.COMMUNICATION: frozenset({"gmail_send"}),
+                Capability.FORGE: frozenset(
+                    {"submit_job", "get_job", "list_jobs"}
+                ),
+                Capability.INVENTIO: frozenset(
+                    {"verify_evidence_integrity", "research"}
+                ),
+                Capability.COMMUNICATION: frozenset(
+                    {"gmail_search", "gmail_read", "gmail_send"}
+                ),
+                Capability.APP: frozenset({"whatsapp_send_message"}),
+                Capability.RESEARCH: frozenset({"search"}),
+                Capability.WEATHER: frozenset({"current"}),
             },
         }
     )

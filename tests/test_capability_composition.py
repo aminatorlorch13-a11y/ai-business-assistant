@@ -224,15 +224,53 @@ def test_production_executor_denies_research_without_explicit_entitlement(tmp_pa
         )
 
 
-def test_production_executor_denies_member_research_even_with_entitlement(tmp_path):
+def test_production_member_can_use_customer_capabilities_but_not_admin_memory_actions(tmp_path):
     composition = _production_composition(
         tmp_path,
         capabilities=frozenset({Capability.RESEARCH}),
     )
-    executor = composition.executor_for_business("business-1")
+    tenant = _production_tenant(UserRole.MEMBER)
+    role_policy = composition._role_policy
 
-    with pytest.raises(PermissionError, match="not authorized"):
-        executor.execute(
-            _production_research_request(),
-            tenant=_production_tenant(UserRole.MEMBER),
+    allowed = [
+        (Capability.MEMORY, "save"),
+        (Capability.MEMORY, "get"),
+        (Capability.MEMORY, "list"),
+        (Capability.FORGE, "submit_job"),
+        (Capability.FORGE, "get_job"),
+        (Capability.FORGE, "list_jobs"),
+        (Capability.INVENTIO, "verify_evidence_integrity"),
+        (Capability.INVENTIO, "research"),
+        (Capability.COMMUNICATION, "gmail_search"),
+        (Capability.COMMUNICATION, "gmail_read"),
+        (Capability.COMMUNICATION, "gmail_send"),
+        (Capability.APP, "whatsapp_send_message"),
+        (Capability.RESEARCH, "search"),
+        (Capability.WEATHER, "current"),
+    ]
+    for capability, operation in allowed:
+        request = CapabilityExecutionRequest(
+            capability=capability,
+            operation=operation,
+            business_id="business-1",
+            arguments={},
+            reason="Member access policy regression test.",
+            channel="test",
+            actor_user_id="user-1",
         )
+        assert role_policy.allows(tenant, request), (capability, operation)
+
+    for capability, operation in [
+        (Capability.MEMORY, "delete"),
+        (Capability.MEMORY, "set_preferred_form_of_address"),
+    ]:
+        request = CapabilityExecutionRequest(
+            capability=capability,
+            operation=operation,
+            business_id="business-1",
+            arguments={},
+            reason="Restricted operation regression test.",
+            channel="test",
+            actor_user_id="user-1",
+        )
+        assert not role_policy.allows(tenant, request), (capability, operation)
